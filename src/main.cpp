@@ -253,25 +253,31 @@ void powerOff() {
 static_assert(sizeof(DATA_PARTITION) <= 17, "partition labels are at most 16 characters");
 #define MAX_DATA_PARTS 32
 
-static char data_label[17];   // the chosen partition, for SPIFFS.begin()
+// The chosen partition. SPIFFS.begin(), the format after a failed mount and SPIFFS.format() (factory reset, also
+// the phone app's) all reach it through its label.
+static const esp_partition_t* data_part;
 
 static DataChoice findDataPartition() {
   DataPartition parts[MAX_DATA_PARTS];
-  char labels[MAX_DATA_PARTS][17];
+  const esp_partition_t* found[MAX_DATA_PARTS];
   int n = 0;
   bool all = true;
   esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, NULL);
   for (; it; it = esp_partition_next(it)) {   // table order
     if (n == MAX_DATA_PARTS) { all = false; break; }
-    const esp_partition_t* p = esp_partition_get(it);
-    strlcpy(labels[n], p->label, sizeof(labels[n]));
-    parts[n] = { labels[n], (uint8_t)p->subtype };
+    found[n] = esp_partition_get(it);
+    parts[n] = { found[n]->label, (uint8_t)found[n]->subtype };
     n++;
   }
   esp_partition_iterator_release(it);
   if (!all) return { PICK_AMBIGUOUS, -1 };   // can't see the whole table: don't guess
   DataChoice c = choosePartition(parts, n, DATA_PARTITION, DATA_PARTITION_STRICT);
-  if (c.index >= 0) strlcpy(data_label, labels[c.index], sizeof(data_label));
+  if (c.index < 0) return c;
+  // the lookup esp_spiffs_init() does with a label (first data partition with it, any subtype) must lead back here
+  if (esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, found[c.index]->label) !=
+      found[c.index])
+    return { PICK_AMBIGUOUS, -1 };
+  data_part = found[c.index];
   return c;
 }
 
@@ -311,13 +317,13 @@ void setup() {
   board.begin();
   // the splash uses the saved colour scheme; only the first boot (formatting, ~22 s) shows it before prefs exist
   DataChoice data = findDataPartition();
-  bool fs_ok = data.index >= 0 && SPIFFS.begin(false, "/spiffs", 10, data_label);
+  bool fs_ok = data.index >= 0 && SPIFFS.begin(false, "/spiffs", 10, data_part->label);
   if (fs_ok) prefsLoad();
   themeApply();
   uiSplash();
   if (data.index < 0) dataPartitionStop(data.result);
   if (!fs_ok) {
-    SPIFFS.begin(true, "/spiffs", 10, data_label);   // formats the data partition (the chosen one only)
+    SPIFFS.begin(true, "/spiffs", 10, data_part->label);   // formats the data partition (the chosen one only)
     prefsLoad();
   }
 

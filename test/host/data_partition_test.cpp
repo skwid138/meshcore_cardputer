@@ -1,5 +1,6 @@
 // Host tests for src/data_partition.cpp (no Arduino, no hardware): ./test/host/run.sh
 #include <stdio.h>
+#include <string.h>
 
 #include "../../src/data_partition.h"
 
@@ -128,6 +129,67 @@ static void testStrictMode() {
   CHECK(c.result == PICK_NAMED_MISSING && c.index == -1);
 }
 
+// SPIFFS.begin(), the format after a failed mount and SPIFFS.format() (factory reset) find the chosen partition again
+// by its label: ESP-IDF takes the first data partition with that label, whatever its subtype (esp_spiffs_init(),
+// v4.4.7). This is that rule.
+static int labelTarget(const DataPartition* parts, int n, const char* label) {
+  for (int i = 0; i < n; i++)
+    if (strcmp(parts[i].label, label) == 0) return i;
+  return -1;
+}
+
+static void testFallbackLabelShared() {
+  // the only SPIFFS partition shares its label with a LittleFS one earlier in the table: mounting and formatting by
+  // that label would hit the LittleFS one
+  const DataPartition before[] = { { "nvs", NVS }, { "spiffs", LITTLEFS }, { "spiffs", SPIFFS } };
+  DataChoice c = PICK(before);
+  CHECK(c.result == PICK_AMBIGUOUS && c.index == -1);
+  const DataPartition after[] = { { "spiffs", SPIFFS }, { "spiffs", COREDUMP } };   // a broken table either way
+  c = PICK(after);
+  CHECK(c.result == PICK_AMBIGUOUS && c.index == -1);
+}
+
+// Every table of up to 4 data partitions over a few labels and subtypes, in both modes: the choice matches the rules,
+// is a SPIFFS partition, and is the one its label leads back to, so mount and format can't land elsewhere.
+static void testEveryTable() {
+  const char* labels[] = { "meshcore", "spiffs", "other" };
+  const uint8_t subtypes[] = { SPIFFS, LITTLEFS, NVS };
+  DataPartition t[4];
+  int chosen = 0, refused = 0;
+  for (int n = 0; n <= 4; n++) {
+    int tables = 1;
+    for (int i = 0; i < n; i++) tables *= 9;
+    for (int k = 0; k < tables; k++) {
+      for (int i = 0, v = k; i < n; i++, v /= 9) t[i] = { labels[v % 9 / 3], subtypes[v % 3] };
+      int named = 0, named_at = -1, spiffs = 0, spiffs_at = -1;
+      for (int i = 0; i < n; i++) {
+        if (strcmp(t[i].label, "meshcore") == 0) { named++; named_at = i; }
+        if (t[i].subtype == SPIFFS) { spiffs++; spiffs_at = i; }
+      }
+      for (int strict = 0; strict <= 1; strict++) {
+        int expect = -1;
+        if (named == 1 && t[named_at].subtype == SPIFFS) expect = named_at;
+        else if (!strict && named == 0 && spiffs == 1) {
+          int same_label = 0;
+          for (int i = 0; i < n; i++) same_label += strcmp(t[i].label, t[spiffs_at].label) == 0;
+          if (same_label == 1) expect = spiffs_at;
+        }
+        DataChoice c = choosePartition(t, n, "meshcore", strict);
+        if (c.index != expect) {
+          printf("  table %d/%d strict=%d: chose %d, expected %d\n", n, k, strict, c.index, expect);
+          failures++;
+          continue;
+        }
+        if (c.index < 0) { refused++; continue; }
+        chosen++;
+        CHECK(t[c.index].subtype == SPIFFS);
+        CHECK(labelTarget(t, n, t[c.index].label) == c.index);
+      }
+    }
+  }
+  CHECK(chosen > 0 && refused > 0);
+}
+
 int main() {
   testNamedPartitionWins();
   testNamedButUnusable();
@@ -136,6 +198,8 @@ int main() {
   testMissing();
   testLabelCompare();
   testStrictMode();
+  testFallbackLabelShared();
+  testEveryTable();
   if (failures) {
     printf("%d check(s) failed\n", failures);
     return 1;
