@@ -17,7 +17,8 @@ static int failures = 0;
 #define NVS      0x02
 #define COREDUMP 0x03
 
-#define PICK(parts) choosePartition(parts, (int)(sizeof(parts) / sizeof(parts[0])), "meshcore")
+#define PICK(parts) choosePartition(parts, (int)(sizeof(parts) / sizeof(parts[0])), "meshcore", false)
+#define PICK_STRICT(parts) choosePartition(parts, (int)(sizeof(parts) / sizeof(parts[0])), "meshcore", true)
 
 static void testNamedPartitionWins() {
   // the named one is used wherever it sits, even after another app's spiffs
@@ -75,7 +76,7 @@ static void testMissing() {
   c = PICK(only_lfs);
   CHECK(c.result == PICK_MISSING && c.index == -1);
 
-  c = choosePartition(nullptr, 0, "meshcore");
+  c = choosePartition(nullptr, 0, "meshcore", false);
   CHECK(c.result == PICK_MISSING && c.index == -1);
 }
 
@@ -90,6 +91,43 @@ static void testLabelCompare() {
   CHECK(c.result == PICK_ONLY_SPIFFS && c.index == 0);
 }
 
+static void testStrictMode() {
+  // the named partition is used exactly as in the default mode
+  const DataPartition launcher[] = {
+    { "nvs", NVS }, { "spiffs", SPIFFS }, { "meshcore", SPIFFS }, { "coredump", COREDUMP } };
+  DataChoice c = PICK_STRICT(launcher);
+  CHECK(c.result == PICK_NAMED && c.index == 2);
+
+  // without it nothing is used, not even the only SPIFFS partition: it may be another app's
+  const DataPartition default_8mb[] = {
+    { "nvs", NVS }, { "otadata", 0x00 }, { "spiffs", SPIFFS }, { "coredump", COREDUMP } };
+  c = PICK_STRICT(default_8mb);
+  CHECK(c.result == PICK_NAMED_MISSING && c.index == -1);
+  const DataPartition renamed[] = { { "nvs", NVS }, { "nodedata", SPIFFS } };
+  c = PICK_STRICT(renamed);
+  CHECK(c.result == PICK_NAMED_MISSING && c.index == -1);
+  const DataPartition none[] = { { "nvs", NVS }, { "coredump", COREDUMP } };
+  c = PICK_STRICT(none);
+  CHECK(c.result == PICK_NAMED_MISSING && c.index == -1);
+  c = choosePartition(nullptr, 0, "meshcore", true);
+  CHECK(c.result == PICK_NAMED_MISSING && c.index == -1);
+
+  // a named partition that can't be ours is refused as in the default mode
+  const DataPartition wrong_type[] = { { "meshcore", LITTLEFS }, { "spiffs", SPIFFS } };
+  c = PICK_STRICT(wrong_type);
+  CHECK(c.result == PICK_NAMED_NOT_SPIFFS && c.index == -1);
+  const DataPartition twice[] = { { "meshcore", SPIFFS }, { "meshcore", SPIFFS } };
+  c = PICK_STRICT(twice);
+  CHECK(c.result == PICK_NAMED_TWICE && c.index == -1);
+
+  // another configured label, e.g. an existing layout's
+  const DataPartition other[] = { { "nvs", NVS }, { "spiffs", SPIFFS }, { "nodedata", SPIFFS } };
+  c = choosePartition(other, 3, "nodedata", true);
+  CHECK(c.result == PICK_NAMED && c.index == 2);
+  c = choosePartition(other, 3, "meshcore", true);
+  CHECK(c.result == PICK_NAMED_MISSING && c.index == -1);
+}
+
 int main() {
   testNamedPartitionWins();
   testNamedButUnusable();
@@ -97,6 +135,7 @@ int main() {
   testAmbiguousRefused();
   testMissing();
   testLabelCompare();
+  testStrictMode();
   if (failures) {
     printf("%d check(s) failed\n", failures);
     return 1;

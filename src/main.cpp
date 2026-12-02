@@ -245,8 +245,12 @@ void powerOff() {
 // ---- which partition holds the node's data (data_partition.h) ----
 
 #ifndef DATA_PARTITION
-  #define DATA_PARTITION "meshcore"
+  #define DATA_PARTITION "meshcore"   // build flag: -D DATA_PARTITION='"name"'
 #endif
+#ifndef DATA_PARTITION_STRICT
+  #define DATA_PARTITION_STRICT 0     // 1: use only the partition labelled DATA_PARTITION, never a lone SPIFFS one
+#endif
+static_assert(sizeof(DATA_PARTITION) <= 17, "partition labels are at most 16 characters");
 #define MAX_DATA_PARTS 32
 
 static char data_label[17];   // the chosen partition, for SPIFFS.begin()
@@ -266,7 +270,7 @@ static DataChoice findDataPartition() {
   }
   esp_partition_iterator_release(it);
   if (!all) return { PICK_AMBIGUOUS, -1 };   // can't see the whole table: don't guess
-  DataChoice c = choosePartition(parts, n, DATA_PARTITION);
+  DataChoice c = choosePartition(parts, n, DATA_PARTITION, DATA_PARTITION_STRICT);
   if (c.index >= 0) strlcpy(data_label, labels[c.index], sizeof(data_label));
   return c;
 }
@@ -280,6 +284,10 @@ static void dataPartitionStop(PickResult why) {   // nothing was mounted or chan
     case PICK_AMBIGUOUS:
       uiStorageAlert("Which data partition?", "Several SPIFFS partitions.", "Label MeshCore's",
                      "\"" DATA_PARTITION "\". Nothing changed.", false);
+      break;
+    case PICK_NAMED_MISSING:
+      uiStorageAlert("No \"" DATA_PARTITION "\" partition", "This build uses only the data",
+                     "partition with that label.", "Nothing was changed.", false);
       break;
     default:   // PICK_NAMED_NOT_SPIFFS, PICK_NAMED_TWICE
       uiStorageAlert("Bad \"" DATA_PARTITION "\" partition", "It must exist once, with", "subtype spiffs.",

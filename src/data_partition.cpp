@@ -1,7 +1,7 @@
 #include <string.h>
 #include "data_partition.h"
 
-DataChoice choosePartition(const DataPartition* parts, int count, const char* name) {
+DataChoice choosePartition(const DataPartition* parts, int count, const char* name, bool strict) {
   int named = -1, named_count = 0, spiffs = -1, spiffs_count = 0;
   for (int i = 0; i < count; i++) {
     if (strncmp(parts[i].label, name, 16) == 0) {
@@ -19,6 +19,7 @@ DataChoice choosePartition(const DataPartition* parts, int count, const char* na
     if (parts[named].subtype != DATA_SUBTYPE_SPIFFS) return { PICK_NAMED_NOT_SPIFFS, -1 };
     return { PICK_NAMED, named };
   }
+  if (strict) return { PICK_NAMED_MISSING, -1 };   // never anyone else's storage
   if (spiffs_count == 1) return { PICK_ONLY_SPIFFS, spiffs };
   return { spiffs_count == 0 ? PICK_MISSING : PICK_AMBIGUOUS, -1 };
 }
