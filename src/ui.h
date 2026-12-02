@@ -58,8 +58,9 @@ bool screenTick();   // every loop while the display is on: true = redraw
 void uiSplash();   // right after board.begin(): something on screen while storage is set up
 void powerOffScreen(bool empty);   // message, then power off (main.cpp powerOff); empty = the battery ran out
 void powerOff();                   // main.cpp: deep sleep until G0
-// main.cpp, during setup: a data problem that only the owner may resolve. With ask, true once F is pressed twice; any
-// other key, G0 or 5 min without a key returns false. Without ask, waits for any key and returns false.
+// main.cpp, during setup: a data problem that only the owner may resolve. With ask, true once F is pressed twice, as two
+// separate presses made after the screen appeared (confirm.h); any other key, G0 or 5 min without a key returns
+// false. Without ask, waits for any key and returns false.
 bool uiStorageAlert(const char* title, const char* line1, const char* line2, const char* line3, bool ask);
 void uiBegin();
 void applyBrightness();

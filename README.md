@@ -71,10 +71,11 @@ also keeps the phone pairing. After an update with M5Burner or esptool, pair the
 `MeshCore-<name>` in the phone's Bluetooth settings, then connect with the PIN from 5 SET.
 
 **Your data is never wiped silently.** If the data partition can't be read (another firmware's files, damage, a flash
-error), MeshCore shows what it found and formats only after you press **F** twice; any other key powers off and keeps
-everything. A blank partition (a fresh install) is still set up automatically. The node's identity is read before
-MeshCore loads it: if it is missing next to other files, cut short or unreadable, MeshCore asks the same way before
-creating a new one, and powering off keeps the old file.
+error), MeshCore shows what it found and formats only after you press **F** twice, as two separate presses (keys held
+or pressed before the screen appears don't count); any other key powers off and keeps everything. A blank partition (a
+fresh install) is still set up automatically. The node's identity is read before MeshCore loads it: if it is missing
+next to other files, cut short or unreadable, MeshCore asks the same way before creating a new one, and powering off
+keeps the old file.
 
 ## Using it
 
