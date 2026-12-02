@@ -315,6 +315,7 @@ void powerOffScreen(bool empty) {
 }
 
 bool uiStorageAlert(const char* title, const char* line1, const char* line2, const char* line3, bool ask) {
+  M5Cardputer.Display.setRotation(1);   // can come before uiSplash()
   bool armed = false;
   for (;;) {
     M5Cardputer.Display.fillScreen(C_BG);

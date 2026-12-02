@@ -115,15 +115,60 @@ static void testFormatDecision() {
 
 // ---- before MeshCore loads (or silently creates) its identity ----
 
+// What the boot-time check saw (main.cpp identityCheck): the volume's file list, then the identity file itself.
+static IdentityFacts volume(int files, bool id_listed) {   // the list was read; the identity file didn't open
+  IdentityFacts f = {};
+  f.listed = true;
+  f.files = files;
+  f.id_listed = id_listed;
+  f.id_size = f.id_read = -1;
+  return f;
+}
+
+static IdentityFacts unlisted() {   // the file list couldn't be read
+  IdentityFacts f = volume(0, false);
+  f.listed = false;
+  return f;
+}
+
+static IdentityFacts opened(IdentityFacts f, long size, long read) {   // ... it opened: its size, and what read back
+  f.id_opened = true;
+  f.id_size = size;
+  f.id_read = read;
+  return f;
+}
+
 static void testIdentityStep() {
-  CHECK(identityStep(96, true) == ID_LOAD);     // the usual case: an existing node
-  CHECK(identityStep(96, false) == ID_LOAD);
-  CHECK(identityStep(128, true) == ID_LOAD);    // MeshCore reads the first 96 bytes
-  CHECK(identityStep(-1, false) == ID_CREATE);  // fresh volume after the first-boot format
-  CHECK(identityStep(0, false) == ID_CREATE);   // a first boot cut off while saving the new identity
-  CHECK(identityStep(-1, true) == ID_ASK);      // identity gone, contacts or settings still there
-  CHECK(identityStep(0, true) == ID_ASK);       // truncated by an interrupted save
-  CHECK(identityStep(95, true) == ID_ASK);
+  // a whole identity reads back: MeshCore will load the same bytes
+  CHECK(identityStep(opened(volume(5, true), 96, 96)) == ID_LOAD);    // the usual case: an existing node
+  CHECK(identityStep(opened(volume(1, true), 96, 96)) == ID_LOAD);    // identity only (not onboarded yet)
+  CHECK(identityStep(opened(volume(5, true), 128, 96)) == ID_LOAD);   // MeshCore reads the first 96 bytes
+  CHECK(identityStep(opened(unlisted(), 96, 96)) == ID_LOAD);         // a file list error elsewhere doesn't matter
+
+  // nothing on the volume at all: the first boot after the format
+  CHECK(identityStep(volume(0, false)) == ID_CREATE);
+
+  // no identity next to other files (settings, contacts, another app's files...)
+  CHECK(identityStep(volume(3, false)) == ID_MISSING);
+  CHECK(identityStep(volume(1, false)) == ID_MISSING);
+
+  // shorter than an identity (a save cut off): evidence of an earlier one, even with nothing else on the volume
+  CHECK(identityStep(opened(volume(1, true), 0, 0)) == ID_TRUNCATED);
+  CHECK(identityStep(opened(volume(1, true), 95, 95)) == ID_TRUNCATED);
+  CHECK(identityStep(opened(volume(4, true), 40, 40)) == ID_TRUNCATED);
+
+  // the size says whole but the read comes up short (a flash or file system error). MeshCore's own read would fail
+  // the same way and silently save a new identity over it, so the size alone must not let it through
+  CHECK(identityStep(opened(volume(5, true), 96, 40)) == ID_UNREADABLE);
+  CHECK(identityStep(opened(volume(1, true), 96, 0)) == ID_UNREADABLE);
+  CHECK(identityStep(opened(volume(5, true), 50, 10)) == ID_UNREADABLE);   // short, and not even that reads back
+  CHECK(identityStep(opened(unlisted(), 96, 40)) == ID_UNREADABLE);
+  // listed, but it won't open
+  CHECK(identityStep(volume(1, true)) == ID_UNREADABLE);
+  CHECK(identityStep(volume(6, true)) == ID_UNREADABLE);
+
+  // the file list can't be read and no identity opens: nothing shows the volume is fresh
+  CHECK(identityStep(unlisted()) == ID_UNKNOWN);
 }
 
 int main() {

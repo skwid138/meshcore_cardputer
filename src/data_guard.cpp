@@ -33,7 +33,13 @@ bool shouldFormat(bool found, DataProbe probe, bool owner_agreed) {
   return owner_agreed;
 }
 
-IdentityStep identityStep(long id_size, bool other_files) {
-  if (id_size >= IDENTITY_FILE_SIZE) return ID_LOAD;
-  return other_files ? ID_ASK : ID_CREATE;   // fresh volume, or a first boot cut off while saving it
+IdentityStep identityStep(const IdentityFacts& f) {
+  if (f.id_opened) {
+    if (f.id_read >= IDENTITY_FILE_SIZE) return ID_LOAD;   // what LocalIdentity::readFrom() needs
+    if (f.id_size < IDENTITY_FILE_SIZE && f.id_read == f.id_size) return ID_TRUNCATED;
+    return ID_UNREADABLE;   // the read came up short of what the file holds: never judge by the size alone
+  }
+  if (!f.listed) return ID_UNKNOWN;
+  if (f.id_listed) return ID_UNREADABLE;   // listed, but it won't open
+  return f.files == 0 ? ID_CREATE : ID_MISSING;
 }

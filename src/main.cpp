@@ -2,6 +2,7 @@
 #include <SPIFFS.h>
 #include <driver/rtc_io.h>
 #include <esp_partition.h>
+#include <dirent.h>
 #include <M5Cardputer.h>
 #include <helpers/ArduinoHelpers.h>
 #include <helpers/MultiSerialInterface.h>
@@ -277,23 +278,63 @@ static bool recoverData() {
   return SPIFFS.begin(true);   // formats the data partition
 }
 
-// MeshCore replaces a missing or short identity file with a new key pair without asking. Next to existing settings,
-// contacts or messages that would orphan them, so the owner decides.
-static const char* const NODE_FILES[] = { "/prefs", "/prefs.json", "/new_prefs", "/contacts3", "/channels2", "/msgs",
-                                          "/quick", "/contacts", "/channels" };
+// MeshCore's identity file (DataStore: IdentityStore(fs, "/identity"), name "_main").
+#define IDENTITY_FILE "/identity/_main.id"
 
-static bool identityConfirmed() {
-  long id_size = -1;
-  if (SPIFFS.exists("/identity/_main.id")) {
-    File f = SPIFFS.open("/identity/_main.id", "r");
-    id_size = f ? (long)f.size() : 0;
-    f.close();
+// Read-only: the volume's file list, then the identity file read the way MeshCore reads it.
+static IdentityStep identityCheck() {
+  IdentityFacts f = { false, 0, false, false, -1, -1 };
+  DIR* dir = opendir("/spiffs");   // POSIX, not File::openNextFile(): that stops at a file that won't open
+  if (dir) {
+    struct dirent* e;
+    for (errno = 0; (e = readdir(dir)); errno = 0) {   // NULL with errno set = a read error, not the end
+      const char* name = e->d_name[0] == '/' ? e->d_name + 1 : e->d_name;
+      f.files++;
+      if (strcmp(name, IDENTITY_FILE + 1) == 0) f.id_listed = true;
+    }
+    f.listed = errno == 0;
+    closedir(dir);
   }
-  bool other_files = false;
-  for (const char* name : NODE_FILES) other_files = other_files || SPIFFS.exists(name);
-  if (identityStep(id_size, other_files) != ID_ASK) return true;
-  const char* why = id_size < 0 ? "No identity, but node data" : "Identity file is damaged";
-  return uiStorageAlert("Identity file missing", why, "Going ahead creates a NEW", "identity for this node.", true);
+  File file = SPIFFS.open(IDENTITY_FILE, "r");
+  if (file && !file.isDirectory()) {   // on SPIFFS a missing path opens as a directory
+    f.id_opened = true;
+    f.id_size = file.size();
+    uint8_t key[IDENTITY_FILE_SIZE];
+    f.id_read = file.read(key, IDENTITY_FILE_SIZE);
+    memset(key, 0, sizeof(key));   // a private key: no copy left on the stack
+  }
+  file.close();
+  return identityStep(f);
+}
+
+// MeshCore makes and saves a new identity without asking whenever it can't load one. Decide first, from read-only
+// checks, before anything else writes to the volume (prefs recovery, migrations). Powers off, keeping everything,
+// unless it is safe to go on.
+static void identityGuard() {
+  IdentityStep step = identityCheck();
+  bool go = true;
+  switch (step) {
+    case ID_TRUNCATED:
+      go = uiStorageAlert("Identity file damaged", "It is shorter than a key.", "Going ahead creates a NEW",
+                          "identity for this node.", true);
+      break;
+    case ID_MISSING:
+      go = uiStorageAlert("Identity file missing", "No identity, but node data", "Going ahead creates a NEW",
+                          "identity for this node.", true);
+      break;
+    case ID_UNREADABLE:   // e.g. a flash read error: powering off keeps it, to retry or to back it up and recover
+      go = uiStorageAlert("Identity file unreadable", "Kept as is: power off, then", "retry or back it up. Going",
+                          "ahead creates a NEW one.", true);
+      break;
+    case ID_UNKNOWN:
+      uiStorageAlert("Data volume unreadable", "Its file list can't be read.", "Back it up with a computer.",
+                     "Nothing was changed.", false);
+      go = false;
+      break;
+    default:   // ID_LOAD, ID_CREATE
+      break;
+  }
+  if (!go) powerOff();   // identity file and node data kept untouched
 }
 
 void setup() {
@@ -310,11 +351,13 @@ void setup() {
   board.begin();
   // the splash uses the saved colour scheme; only the first boot (formatting, ~22 s) shows it before prefs exist
   bool fs_ok = SPIFFS.begin(false);
+  if (fs_ok) identityGuard();   // before prefsLoad(): it may finish an interrupted save
   if (fs_ok) prefsLoad();
   themeApply();
   uiSplash();
   if (!fs_ok) {
     if (!recoverData()) powerOff();   // data kept untouched
+    identityGuard();
     prefsLoad();
   }
 
@@ -326,7 +369,6 @@ void setup() {
   int mv = board.getBattMilliVolts();   // turned on with an empty battery (under 2.5 V = no battery reading)
   if (mv > 2500 && mv < BATT_EMPTY_MV + 50) powerOffScreen(true);
   store.begin();
-  if (!identityConfirmed()) powerOff();   // identity file and node data kept untouched
   the_mesh.begin();
   migrateOldData();
   msgsLoad();

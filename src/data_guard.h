@@ -17,9 +17,26 @@ DataProbe probeData(ReadFlash read, uint32_t size);
 bool formatNeedsOwner(bool found, DataProbe probe);              // show the format warning
 bool shouldFormat(bool found, DataProbe probe, bool owner_agreed);
 
-// Before MeshCore loads its identity, which it silently replaces when the file is missing or short. id_size: bytes
-// in /identity/_main.id, -1 = no file. other_files: anything else on the volume (settings, contacts, messages...).
-enum IdentityStep { ID_LOAD, ID_CREATE, ID_ASK };
-IdentityStep identityStep(long id_size, bool other_files);
+// Before MeshCore loads its identity. MyMesh::begin() makes and saves a new one, without asking, whenever
+// /identity/_main.id doesn't exist, won't open or reads back short of 96 bytes. These facts come from read-only
+// checks made before anything writes to the volume (main.cpp identityCheck).
+struct IdentityFacts {
+  bool listed;      // the volume's file list was read to the end without an error
+  int  files;       // files in that list, the identity included
+  bool id_listed;   // the identity file is in it
+  bool id_opened;   // the identity file opened for reading
+  long id_size;     // its size as the file system reports it, -1 = not opened
+  long id_read;     // bytes that actually read back from its start (up to IDENTITY_FILE_SIZE), -1 = not opened
+};
+
+enum IdentityStep {
+  ID_LOAD,         // a whole identity reads back: MeshCore loads the same bytes
+  ID_CREATE,       // nothing at all on the volume (the first boot): MeshCore creates the identity
+  ID_TRUNCATED,    // shorter than an identity, e.g. a save cut off: ask before replacing it
+  ID_MISSING,      // no identity next to other files: ask before creating one
+  ID_UNREADABLE,   // there, but it won't open or a read fails: keep it for recovery, replace it only if asked
+  ID_UNKNOWN       // no identity opens and the file list can't be read: nothing shows the volume is fresh
+};
+IdentityStep identityStep(const IdentityFacts& f);
 
 #define IDENTITY_FILE_SIZE 96   // public key + private key (mesh::LocalIdentity::writeTo)
