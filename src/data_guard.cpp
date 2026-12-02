@@ -32,3 +32,8 @@ bool shouldFormat(bool found, DataProbe probe, bool owner_agreed) {
   if (probe == PROBE_ERASED) return true;   // first boot: nothing to lose
   return owner_agreed;
 }
+
+IdentityStep identityStep(long id_size, bool other_files) {
+  if (id_size >= IDENTITY_FILE_SIZE) return ID_LOAD;
+  return other_files ? ID_ASK : ID_CREATE;   // fresh volume, or a first boot cut off while saving it
+}

@@ -242,7 +242,7 @@ void powerOff() {
   deepSleep();
 }
 
-// ---- data partition: never wiped without the owner ----
+// ---- data partition and identity: never wiped without the owner ----
 
 // What the label-less SPIFFS.begin() mounts: ESP-IDF takes the first SPIFFS-subtype partition in the table.
 static const esp_partition_t* data_part;
@@ -277,6 +277,25 @@ static bool recoverData() {
   return SPIFFS.begin(true);   // formats the data partition
 }
 
+// MeshCore replaces a missing or short identity file with a new key pair without asking. Next to existing settings,
+// contacts or messages that would orphan them, so the owner decides.
+static const char* const NODE_FILES[] = { "/prefs", "/prefs.json", "/new_prefs", "/contacts3", "/channels2", "/msgs",
+                                          "/quick", "/contacts", "/channels" };
+
+static bool identityConfirmed() {
+  long id_size = -1;
+  if (SPIFFS.exists("/identity/_main.id")) {
+    File f = SPIFFS.open("/identity/_main.id", "r");
+    id_size = f ? (long)f.size() : 0;
+    f.close();
+  }
+  bool other_files = false;
+  for (const char* name : NODE_FILES) other_files = other_files || SPIFFS.exists(name);
+  if (identityStep(id_size, other_files) != ID_ASK) return true;
+  const char* why = id_size < 0 ? "No identity, but node data" : "Identity file is damaged";
+  return uiStorageAlert("Identity file missing", why, "Going ahead creates a NEW", "identity for this node.", true);
+}
+
 void setup() {
   if (esp_reset_reason() == ESP_RST_DEEPSLEEP && soft_off) {
     if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {   // still off: put the GPS back to sleep
@@ -307,6 +326,7 @@ void setup() {
   int mv = board.getBattMilliVolts();   // turned on with an empty battery (under 2.5 V = no battery reading)
   if (mv > 2500 && mv < BATT_EMPTY_MV + 50) powerOffScreen(true);
   store.begin();
+  if (!identityConfirmed()) powerOff();   // identity file and node data kept untouched
   the_mesh.begin();
   migrateOldData();
   msgsLoad();

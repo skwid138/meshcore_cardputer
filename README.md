@@ -72,7 +72,8 @@ also keeps the phone pairing. After an update with M5Burner or esptool, pair the
 
 **Your data is never wiped silently.** If the data partition can't be read (another firmware's files, damage, a flash
 error), MeshCore shows what it found and formats only after you press **F** twice; any other key powers off and keeps
-everything. A blank partition (a fresh install) is still set up automatically.
+everything. A blank partition (a fresh install) is still set up automatically. If the identity file is missing or
+damaged while settings or contacts remain, it asks the same way before creating a new identity.
 
 ## Using it
 

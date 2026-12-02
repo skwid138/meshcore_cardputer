@@ -113,9 +113,23 @@ static void testFormatDecision() {
   }
 }
 
+// ---- before MeshCore loads (or silently creates) its identity ----
+
+static void testIdentityStep() {
+  CHECK(identityStep(96, true) == ID_LOAD);     // the usual case: an existing node
+  CHECK(identityStep(96, false) == ID_LOAD);
+  CHECK(identityStep(128, true) == ID_LOAD);    // MeshCore reads the first 96 bytes
+  CHECK(identityStep(-1, false) == ID_CREATE);  // fresh volume after the first-boot format
+  CHECK(identityStep(0, false) == ID_CREATE);   // a first boot cut off while saving the new identity
+  CHECK(identityStep(-1, true) == ID_ASK);      // identity gone, contacts or settings still there
+  CHECK(identityStep(0, true) == ID_ASK);       // truncated by an interrupted save
+  CHECK(identityStep(95, true) == ID_ASK);
+}
+
 int main() {
   testProbe();
   testFormatDecision();
+  testIdentityStep();
   if (failures) {
     printf("%d check(s) failed\n", failures);
     return 1;
