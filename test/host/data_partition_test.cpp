@@ -90,6 +90,11 @@ static void testLabelCompare() {
   const DataPartition prefix[] = { { "meshcor", SPIFFS } };
   c = PICK(prefix);
   CHECK(c.result == PICK_ONLY_SPIFFS && c.index == 0);
+
+  // the only SPIFFS partition's label must be its alone, compared whole: a longer one sharing its start is another
+  const DataPartition near[] = { { "spiffs", SPIFFS }, { "spiffs_old", LITTLEFS } };
+  c = PICK(near);
+  CHECK(c.result == PICK_ONLY_SPIFFS && c.index == 0);
 }
 
 static void testStrictMode() {
