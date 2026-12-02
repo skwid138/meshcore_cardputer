@@ -314,6 +314,36 @@ void powerOffScreen(bool empty) {
   powerOff();
 }
 
+bool uiStorageAlert(const char* title, const char* line1, const char* line2, const char* line3, bool ask) {
+  bool armed = false;
+  for (;;) {
+    M5Cardputer.Display.fillScreen(C_BG);
+    M5Cardputer.Display.setFont(&fonts::AsciiFont8x16);
+    M5Cardputer.Display.setTextColor(C_ALERT, C_BG);
+    M5Cardputer.Display.drawString(title, 8, 8);
+    M5Cardputer.Display.setTextColor(C_FG, C_BG);
+    M5Cardputer.Display.drawString(line1, 8, 32);
+    M5Cardputer.Display.setTextColor(C_DIM, C_BG);
+    M5Cardputer.Display.drawString(line2, 8, 56);
+    M5Cardputer.Display.drawString(line3, 8, 72);
+    M5Cardputer.Display.setTextColor(armed ? C_ALERT : C_FG, C_BG);
+    const char* hint = !ask ? "Any key: power off" : armed ? "Press F again to go ahead" : "F twice: go ahead";
+    M5Cardputer.Display.drawString(hint, 8, 96);
+    if (ask) M5Cardputer.Display.drawString("Any other key: power off", 8, 112);
+    Key k;
+    uint32_t since = millis();
+    for (;;) {   // unattended for 5 min: power off, keeping the data
+      M5Cardputer.update();
+      if (M5Cardputer.BtnA.wasPressed() || millis() - since > 300000) return false;
+      if (readKey(k)) break;
+      delay(10);
+    }
+    if (!ask || k.code != K_CHAR || (k.ch != 'f' && k.ch != 'F')) return false;
+    if (armed) return true;
+    armed = true;
+  }
+}
+
 // ---------------------------------------------------------------- main loop
 
 void uiSplash() {

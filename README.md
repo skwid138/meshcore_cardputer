@@ -70,6 +70,10 @@ plugging in USB, release after 2–3 s; after flashing, switch it off and on.
 also keeps the phone pairing. After an update with M5Burner or esptool, pair the phone app again: forget
 `MeshCore-<name>` in the phone's Bluetooth settings, then connect with the PIN from 5 SET.
 
+**Next to other firmware** (e.g. under a launcher), label MeshCore's data partition `meshcore`: a partition with that
+label is always the one it uses. With a single data partition nothing changes. With several and none labelled
+`meshcore`, MeshCore asks you to label one instead of guessing, and changes nothing.
+
 ## Using it
 
 | Key | Action |
