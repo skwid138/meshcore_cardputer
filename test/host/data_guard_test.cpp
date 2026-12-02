@@ -1,0 +1,125 @@
+// Host tests for src/data_guard.cpp (no Arduino, no hardware): ./test/host/run.sh
+#include <stdio.h>
+#include <string.h>
+#include <vector>
+
+#include "../../src/data_guard.h"
+
+static int failures = 0;
+#define CHECK(cond)                                                \
+  do {                                                             \
+    if (!(cond)) {                                                 \
+      printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
+      failures++;                                                  \
+    }                                                              \
+  } while (0)
+
+// ---- a synthetic partition behind the ReadFlash callback ----
+
+static std::vector<uint8_t> flash;
+static long fail_at = -1;   // a read that covers this offset fails
+
+static bool readFake(uint32_t offset, uint8_t* dest, size_t len) {
+  if (fail_at >= 0 && (long)offset <= fail_at && fail_at < (long)(offset + len)) return false;
+  if (offset + len > flash.size()) return false;
+  memcpy(dest, &flash[offset], len);
+  return true;
+}
+
+static void erased(size_t size) {
+  flash.assign(size, 0xFF);
+  fail_at = -1;
+}
+
+static void putLittlefsSuperblock(size_t block) {   // revision, tag, then the magic (littlefs lfs.c)
+  memcpy(&flash[block * 4096 + 8], "littlefs", 8);
+}
+
+static DataProbe probe() { return probeData(readFake, flash.size()); }
+
+// ---- probe ----
+
+static void testProbe() {
+  erased(0x70000);
+  CHECK(probe() == PROBE_ERASED);
+
+  erased(0x180000);   // default_8MB data partition
+  CHECK(probe() == PROBE_ERASED);
+
+  erased(0x70000);
+  flash[flash.size() - 1] = 0x00;   // one programmed byte at the very end
+  CHECK(probe() == PROBE_UNKNOWN);
+
+  erased(0x70000);
+  flash[4096] = 0x7F;   // one bit at the start of block 1
+  CHECK(probe() == PROBE_UNKNOWN);
+
+  erased(0x70000);
+  putLittlefsSuperblock(0);
+  CHECK(probe() == PROBE_LITTLEFS);
+
+  erased(0x70000);
+  putLittlefsSuperblock(1);   // LittleFS keeps its superblock in block 0 or 1
+  CHECK(probe() == PROBE_LITTLEFS);
+
+  erased(0x70000);
+  memcpy(&flash[2 * 4096 + 8], "littlefs", 8);   // block 2 is not a superblock position
+  CHECK(probe() == PROBE_UNKNOWN);
+
+  erased(0x70000);
+  for (size_t i = 0; i < 4096; i++) flash[i] = (uint8_t)(i * 7);   // e.g. a SPIFFS volume or stale code
+  CHECK(probe() == PROBE_UNKNOWN);
+
+  erased(0x70000);
+  fail_at = 0x30000;   // a read error must never be taken for an empty partition
+  CHECK(probe() == PROBE_READ_ERROR);
+
+  erased(0x70000);
+  fail_at = 0x70000 - 1;   // ... including in the very last chunk
+  CHECK(probe() == PROBE_READ_ERROR);
+
+  erased(0x70000);
+  putLittlefsSuperblock(0);
+  fail_at = 0x20000;   // recognised data, then a read error: still not erased
+  CHECK(probe() != PROBE_ERASED);
+
+  erased(4096 + 100);   // a size that is not a whole number of chunks
+  flash[flash.size() - 1] = 0x00;
+  CHECK(probe() == PROBE_UNKNOWN);
+
+  erased(0);
+  CHECK(probe() != PROBE_ERASED);   // nothing to read is no evidence of emptiness
+}
+
+// ---- what to do after a failed mount ----
+
+static void testFormatDecision() {
+  // no data partition: nothing to format, nothing to ask
+  CHECK(!formatNeedsOwner(false, PROBE_ERASED));
+  CHECK(!formatNeedsOwner(false, PROBE_UNKNOWN));
+  CHECK(!shouldFormat(false, PROBE_ERASED, true));
+  CHECK(!shouldFormat(false, PROBE_LITTLEFS, true));
+
+  // first boot: a verified erased partition is formatted without asking (as before)
+  CHECK(!formatNeedsOwner(true, PROBE_ERASED));
+  CHECK(shouldFormat(true, PROBE_ERASED, false));
+
+  // anything else needs the owner, and declining keeps the data
+  const DataProbe others[] = { PROBE_LITTLEFS, PROBE_UNKNOWN, PROBE_READ_ERROR };
+  for (DataProbe p : others) {
+    CHECK(formatNeedsOwner(true, p));
+    CHECK(!shouldFormat(true, p, false));
+    CHECK(shouldFormat(true, p, true));
+  }
+}
+
+int main() {
+  testProbe();
+  testFormatDecision();
+  if (failures) {
+    printf("%d check(s) failed\n", failures);
+    return 1;
+  }
+  printf("all checks passed\n");
+  return 0;
+}

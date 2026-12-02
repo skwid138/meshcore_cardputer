@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <SPIFFS.h>
 #include <driver/rtc_io.h>
+#include <esp_partition.h>
 #include <M5Cardputer.h>
 #include <helpers/ArduinoHelpers.h>
 #include <helpers/MultiSerialInterface.h>
@@ -9,6 +10,7 @@
 #include "chat_client.h"
 #include "ui.h"
 #include "wardrive.h"
+#include "data_guard.h"
 
 // Same objects and setup order as MeshCore's companion_radio main.cpp: the official engine serves the phone app
 // over Bluetooth, and the device UI (ChatClient + ui) is its listener.
@@ -240,6 +242,41 @@ void powerOff() {
   deepSleep();
 }
 
+// ---- data partition: never wiped without the owner ----
+
+// What the label-less SPIFFS.begin() mounts: ESP-IDF takes the first SPIFFS-subtype partition in the table.
+static const esp_partition_t* data_part;
+
+static bool readData(uint32_t offset, uint8_t* dest, size_t len) {
+  return esp_partition_read(data_part, offset, dest, len) == ESP_OK;
+}
+
+static const char* probeText(DataProbe p) {
+  switch (p) {
+    case PROBE_LITTLEFS:   return "Holds another app's LittleFS";
+    case PROBE_READ_ERROR: return "Flash read error";
+    default:               return "Damaged or unknown data";
+  }
+}
+
+// The data partition didn't mount. Format it at once only if it is verifiably empty (first boot); otherwise only
+// if the owner agrees. Declining keeps every byte and powers off. True once mounted.
+static bool recoverData() {
+  data_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
+  bool found = data_part != NULL;
+  if (!found) {
+    uiStorageAlert("No data partition", "The partition table has no", "SPIFFS data partition.",
+                   "Nothing was changed.", false);
+    return false;
+  }
+  DataProbe probe = probeData(readData, data_part->size);
+  bool agreed = formatNeedsOwner(found, probe) &&
+                uiStorageAlert("Data partition unreadable", probeText(probe), "Formatting erases it and",
+                               "creates a NEW identity.", true);
+  if (!shouldFormat(found, probe, agreed)) return false;
+  return SPIFFS.begin(true);   // formats the data partition
+}
+
 void setup() {
   if (esp_reset_reason() == ESP_RST_DEEPSLEEP && soft_off) {
     if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {   // still off: put the GPS back to sleep
@@ -258,7 +295,7 @@ void setup() {
   themeApply();
   uiSplash();
   if (!fs_ok) {
-    SPIFFS.begin(true);   // formats the data partition
+    if (!recoverData()) powerOff();   // data kept untouched
     prefsLoad();
   }
 
