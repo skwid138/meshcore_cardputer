@@ -281,8 +281,8 @@ static bool recoverData() {
 // MeshCore's identity file (DataStore: IdentityStore(fs, "/identity"), name "_main").
 #define IDENTITY_FILE "/identity/_main.id"
 
-// Read-only: the volume's file list, then the identity file read the way MeshCore reads it.
-static IdentityStep identityCheck() {
+// Read-only: the volume's file list, then the identity file read the way MeshCore reads it. seen gets its bytes.
+static IdentityStep identityCheck(uint8_t seen[IDENTITY_FILE_SIZE]) {
   IdentityFacts f = { false, 0, false, false, -1, -1 };
   DIR* dir = opendir("/spiffs");   // POSIX, not File::openNextFile(): that stops at a file that won't open
   if (dir) {
@@ -299,9 +299,7 @@ static IdentityStep identityCheck() {
   if (file && !file.isDirectory()) {   // on SPIFFS a missing path opens as a directory
     f.id_opened = true;
     f.id_size = file.size();
-    uint8_t key[IDENTITY_FILE_SIZE];
-    f.id_read = file.read(key, IDENTITY_FILE_SIZE);
-    memset(key, 0, sizeof(key));   // a private key: no copy left on the stack
+    f.id_read = file.read(seen, IDENTITY_FILE_SIZE);
   }
   file.close();
   return identityStep(f);
@@ -309,9 +307,9 @@ static IdentityStep identityCheck() {
 
 // MeshCore makes and saves a new identity without asking whenever it can't load one. Decide first, from read-only
 // checks, before anything else writes to the volume (prefs recovery, migrations). Powers off, keeping everything,
-// unless it is safe to go on.
-static void identityGuard() {
-  IdentityStep step = identityCheck();
+// unless it is safe to go on; returns what was found, and seen what was read.
+static IdentityStep identityGuard(uint8_t seen[IDENTITY_FILE_SIZE]) {
+  IdentityStep step = identityCheck(seen);
   bool go = true;
   switch (step) {
     case ID_TRUNCATED:
@@ -335,6 +333,25 @@ static void identityGuard() {
       break;
   }
   if (!go) powerOff();   // identity file and node data kept untouched
+  return step;
+}
+
+// MyMesh::begin() reads the identity file again. If that read failed after ours succeeded (a flash fault in between),
+// it has already saved a new identity over the file: write back the one read before, and stop.
+static void identityRecheck(IdentityStep step, uint8_t seen[IDENTITY_FILE_SIZE]) {
+  if (identityReplaced(step, seen, the_mesh.self_id.pub_key)) {
+    File f = SPIFFS.open(IDENTITY_FILE, "w");
+    if (f) f.write(seen, IDENTITY_FILE_SIZE);
+    f.close();
+    uint8_t back[IDENTITY_FILE_SIZE];
+    bool ok = identityCheck(back) == ID_LOAD && memcmp(back, seen, IDENTITY_FILE_SIZE) == 0;
+    memset(back, 0, sizeof(back));
+    memset(seen, 0, IDENTITY_FILE_SIZE);
+    uiStorageAlert("Identity read failed", "MeshCore made a new one.", ok ? "The old one was put back." :
+                   "Putting the old one back", ok ? "Turn on again." : "failed.", false);
+    powerOff();
+  }
+  memset(seen, 0, IDENTITY_FILE_SIZE);   // a private key: no copy left on the stack
 }
 
 void setup() {
@@ -351,13 +368,15 @@ void setup() {
   board.begin();
   // the splash uses the saved colour scheme; only the first boot (formatting, ~22 s) shows it before prefs exist
   bool fs_ok = SPIFFS.begin(false);
-  if (fs_ok) identityGuard();   // before prefsLoad(): it may finish an interrupted save
+  uint8_t id_seen[IDENTITY_FILE_SIZE] = {};   // the identity as read before MeshCore loads it
+  IdentityStep id_step = ID_CREATE;
+  if (fs_ok) id_step = identityGuard(id_seen);   // before prefsLoad(): it may finish an interrupted save
   if (fs_ok) prefsLoad();
   themeApply();
   uiSplash();
   if (!fs_ok) {
     if (!recoverData()) powerOff();   // data kept untouched
-    identityGuard();
+    id_step = identityGuard(id_seen);
     prefsLoad();
   }
 
@@ -370,6 +389,7 @@ void setup() {
   if (mv > 2500 && mv < BATT_EMPTY_MV + 50) powerOffScreen(true);
   store.begin();
   the_mesh.begin();
+  identityRecheck(id_step, id_seen);
   migrateOldData();
   msgsLoad();
   quickLoad();

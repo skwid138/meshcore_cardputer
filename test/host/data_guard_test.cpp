@@ -171,10 +171,30 @@ static void testIdentityStep() {
   CHECK(identityStep(unlisted()) == ID_UNKNOWN);
 }
 
+// ---- after MeshCore's begin(), which read the identity file again ----
+
+static void testIdentityReplaced() {
+  uint8_t seen[IDENTITY_FILE_SIZE], pub[IDENTITY_PUB_SIZE];
+  for (int i = 0; i < IDENTITY_FILE_SIZE; i++) seen[i] = (uint8_t)(i * 7 + 1);
+  memcpy(pub, seen, sizeof(pub));   // the file starts with the public key
+  CHECK(!identityReplaced(ID_LOAD, seen, pub));   // MeshCore loaded what was read before
+
+  pub[IDENTITY_PUB_SIZE - 1] ^= 0x01;   // its read failed after ours and it saved a new identity
+  CHECK(identityReplaced(ID_LOAD, seen, pub));
+  pub[IDENTITY_PUB_SIZE - 1] ^= 0x01;
+  pub[0] ^= 0x80;
+  CHECK(identityReplaced(ID_LOAD, seen, pub));
+
+  // only a loaded identity can be replaced behind the check's back: in every other case a new one was expected
+  const IdentityStep others[] = { ID_CREATE, ID_TRUNCATED, ID_MISSING, ID_UNREADABLE, ID_UNKNOWN };
+  for (IdentityStep step : others) CHECK(!identityReplaced(step, seen, pub));
+}
+
 int main() {
   testProbe();
   testFormatDecision();
   testIdentityStep();
+  testIdentityReplaced();
   if (failures) {
     printf("%d check(s) failed\n", failures);
     return 1;

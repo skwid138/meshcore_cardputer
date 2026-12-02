@@ -43,3 +43,7 @@ IdentityStep identityStep(const IdentityFacts& f) {
   if (f.id_listed) return ID_UNREADABLE;   // listed, but it won't open
   return f.files == 0 ? ID_CREATE : ID_MISSING;
 }
+
+bool identityReplaced(IdentityStep step, const uint8_t* seen, const uint8_t* loaded_pub) {
+  return step == ID_LOAD && memcmp(seen, loaded_pub, IDENTITY_PUB_SIZE) != 0;
+}

@@ -39,4 +39,9 @@ enum IdentityStep {
 };
 IdentityStep identityStep(const IdentityFacts& f);
 
+// After MyMesh::begin(), which reads the identity file again: a public key other than the one read before means its
+// read failed after ours succeeded (a fault in between), and it has already saved a new identity over the file.
+bool identityReplaced(IdentityStep step, const uint8_t* seen, const uint8_t* loaded_pub);
+
 #define IDENTITY_FILE_SIZE 96   // public key + private key (mesh::LocalIdentity::writeTo)
+#define IDENTITY_PUB_SIZE  32   // the file starts with the public key
