@@ -74,7 +74,8 @@ also keeps the phone pairing. After an update with M5Burner or esptool, pair the
 label is always the one it uses. With a single SPIFFS partition (the standard layout) nothing changes. With several and
 none labelled `meshcore`, MeshCore asks you to label one instead of guessing, and changes nothing. A build can set the
 label (`-D DATA_PARTITION='"name"'`) and require it (`-D DATA_PARTITION_STRICT=1`): a strict build never falls back to
-a lone SPIFFS partition with another label, which may belong to another app.
+a lone SPIFFS partition with another label, which may belong to another app. If the chosen partition doesn't mount,
+MeshCore still formats it as before (that partition only), without asking.
 
 ## Using it
 
