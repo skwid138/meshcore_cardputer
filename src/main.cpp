@@ -236,6 +236,9 @@ void powerOff() {
   if (radio_ok) radio.sleep(false);       // cold sleep, TCXO off
   digitalWrite(P_LORA_NSS, HIGH);         // keep the radio deselected while the ESP32 sleeps
   rtc_gpio_hold_en((gpio_num_t)P_LORA_NSS);
+  // a storage alert can stop the boot before gpsBegin(): without its serial port the standby command would go
+  // nowhere and the GPS would keep tracking (~30 mA) until the timer wake
+  if (!Serial1) Serial1.begin(115200, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
   gpsSleepLong();
   M5Cardputer.Speaker.end();
   M5Cardputer.Display.setBrightness(0);
