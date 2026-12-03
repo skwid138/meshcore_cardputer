@@ -278,6 +278,7 @@ static bool recoverData() {
                 uiStorageAlert("Data partition unreadable", probeText(probe), "Formatting erases it and",
                                "creates a NEW identity.", true);
   if (!shouldFormat(found, probe, agreed)) return false;
+  uiSplash(true);
   return SPIFFS.begin(true);   // formats the data partition
 }
 
@@ -378,14 +379,14 @@ void setup() {
   rtc_gpio_hold_dis((gpio_num_t)P_LORA_NSS);
   Serial.begin(115200);
   board.begin();
-  // the splash uses the saved colour scheme; only the first boot (formatting, ~22 s) shows it before prefs exist
+  // the splash uses the saved colour scheme; only a format (~22 s) shows one before prefs exist
   bool fs_ok = SPIFFS.begin(false);
   uint8_t id_seen[IDENTITY_FILE_SIZE] = {};   // the identity as read before MeshCore loads it
   IdentityStep id_step = ID_CREATE;
   if (fs_ok) id_step = identityGuard(id_seen);   // before prefsLoad(): it may finish an interrupted save
   if (fs_ok) prefsLoad();
   themeApply();
-  uiSplash();
+  uiSplash(false);
   if (!fs_ok) {
     if (!recoverData()) powerOff();   // data kept untouched
     id_step = identityGuard(id_seen);

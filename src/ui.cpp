@@ -358,15 +358,15 @@ bool uiStorageAlert(const char* title, const char* line1, const char* line2, con
 
 // ---------------------------------------------------------------- main loop
 
-void uiSplash() {
+void uiSplash(bool formatting) {
   M5Cardputer.Display.setRotation(1);
   M5Cardputer.Display.fillScreen(C_BG);
   M5Cardputer.Display.setFont(&fonts::AsciiFont8x16);
   M5Cardputer.Display.setTextColor(C_FG, C_BG);
   M5Cardputer.Display.drawString("MeshCore Cardputer v" FW_VERSION, 8, 48);
   M5Cardputer.Display.setTextColor(C_DIM, C_BG);
-  M5Cardputer.Display.drawString("Starting... first boot can", 8, 72);
-  M5Cardputer.Display.drawString("take up to a minute", 8, 88);
+  M5Cardputer.Display.drawString(formatting ? "Formatting the data" : "Starting...", 8, 72);
+  if (formatting) M5Cardputer.Display.drawString("partition: up to a minute", 8, 88);
 }
 
 void uiBegin() {

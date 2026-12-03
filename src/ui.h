@@ -55,7 +55,8 @@ void screenKey(const Key& k);
 bool screenShowsConv(const uint8_t conv[]);
 bool screenTick();   // every loop while the display is on: true = redraw
 
-void uiSplash();   // right after board.begin(): something on screen while storage is set up
+void uiSplash(bool formatting);   // right after board.begin(): something on screen while storage is set up;
+                                  // again with formatting just before a format (it takes up to a minute)
 void powerOffScreen(bool empty);   // message, then power off (main.cpp powerOff); empty = the battery ran out
 void powerOff();                   // main.cpp: deep sleep until G0
 // main.cpp, during setup: a data problem that only the owner may resolve. With ask, true once F is pressed twice, as two
