@@ -2,6 +2,7 @@
 #include "target.h"
 #include "chat_client.h"
 #include "wardrive.h"
+#include "confirm.h"
 
 const uint8_t BRIGHTNESS_LEVELS[4] = { 32, 80, 160, 255 };
 const uint16_t SCREEN_OFF_SECS[6] = { 15, 30, 60, 120, 300, 0 };
@@ -314,17 +315,58 @@ void powerOffScreen(bool empty) {
   powerOff();
 }
 
+// Held right now, for confirm.h: nothing, F alone, or anything else (G0 included). Exactly one key down that reads
+// 'f' (or 'F' with caps lock) is F alone; with Shift, Fn or any second key it is something else.
+static Keys alertKeys() {
+  auto& kb = M5Cardputer.Keyboard;
+  if (M5Cardputer.BtnA.isPressed()) return KEYS_OTHER;
+  if (!kb.isPressed()) return KEYS_NONE;
+  return kb.isPressed() == 1 && (kb.isKeyPressed('f') || kb.isKeyPressed('F')) ? KEYS_F : KEYS_OTHER;
+}
+
+bool uiStorageAlert(const char* title, const char* line1, const char* line2, const char* line3, bool ask) {
+  M5Cardputer.Display.setRotation(1);   // can come before uiSplash()
+  Confirm c;
+  uint32_t start = millis();
+  confirmStart(c, start);
+  for (int drawn = -1;; delay(10)) {
+    bool armed = confirmArmed(c);
+    if (armed != drawn) {
+      drawn = armed;
+      M5Cardputer.Display.fillScreen(C_BG);
+      M5Cardputer.Display.setFont(&fonts::AsciiFont8x16);
+      M5Cardputer.Display.setTextColor(C_ALERT, C_BG);
+      M5Cardputer.Display.drawString(title, 8, 8);
+      M5Cardputer.Display.setTextColor(C_FG, C_BG);
+      M5Cardputer.Display.drawString(line1, 8, 32);
+      M5Cardputer.Display.setTextColor(C_DIM, C_BG);
+      M5Cardputer.Display.drawString(line2, 8, 56);
+      M5Cardputer.Display.drawString(line3, 8, 72);
+      M5Cardputer.Display.setTextColor(armed ? C_ALERT : C_FG, C_BG);
+      const char* hint = !ask ? "Any key: power off" : armed ? "Press F again to go ahead" : "F twice: go ahead";
+      M5Cardputer.Display.drawString(hint, 8, 96);
+      if (ask) M5Cardputer.Display.drawString("Any other key: power off", 8, 112);
+    }
+    M5Cardputer.update();
+    Keys keys = alertKeys();
+    if (!ask && keys == KEYS_F) keys = KEYS_OTHER;   // any key
+    Answer a = confirmStep(c, keys, millis());
+    if (a != ANSWER_WAIT) return a == ANSWER_YES;
+    if (millis() - start > 300000) return false;   // unattended for 5 min: power off, keeping the data
+  }
+}
+
 // ---------------------------------------------------------------- main loop
 
-void uiSplash() {
+void uiSplash(bool formatting) {
   M5Cardputer.Display.setRotation(1);
   M5Cardputer.Display.fillScreen(C_BG);
   M5Cardputer.Display.setFont(&fonts::AsciiFont8x16);
   M5Cardputer.Display.setTextColor(C_FG, C_BG);
   M5Cardputer.Display.drawString("MeshCore Cardputer v" FW_VERSION, 8, 48);
   M5Cardputer.Display.setTextColor(C_DIM, C_BG);
-  M5Cardputer.Display.drawString("Starting... first boot can", 8, 72);
-  M5Cardputer.Display.drawString("take up to a minute", 8, 88);
+  M5Cardputer.Display.drawString(formatting ? "Formatting the data" : "Starting...", 8, 72);
+  if (formatting) M5Cardputer.Display.drawString("partition: up to a minute", 8, 88);
 }
 
 void uiBegin() {
