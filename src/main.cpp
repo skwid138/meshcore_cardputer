@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <SPIFFS.h>
 #include <driver/rtc_io.h>
+#include <esp_partition.h>
 #include <M5Cardputer.h>
 #include <helpers/ArduinoHelpers.h>
 #include <helpers/MultiSerialInterface.h>
@@ -9,6 +10,7 @@
 #include "chat_client.h"
 #include "ui.h"
 #include "wardrive.h"
+#include "data_partition.h"
 
 // Same objects and setup order as MeshCore's companion_radio main.cpp: the official engine serves the phone app
 // over Bluetooth, and the device UI (ChatClient + ui) is its listener.
@@ -240,6 +242,67 @@ void powerOff() {
   deepSleep();
 }
 
+// ---- which partition holds the node's data (data_partition.h) ----
+
+#ifndef DATA_PARTITION
+  #define DATA_PARTITION "meshcore"   // build flag: -D DATA_PARTITION='"name"'
+#endif
+#ifndef DATA_PARTITION_STRICT
+  #define DATA_PARTITION_STRICT 0     // 1: use only the partition labelled DATA_PARTITION, never a lone SPIFFS one
+#endif
+static_assert(sizeof(DATA_PARTITION) <= 17, "partition labels are at most 16 characters");
+#define MAX_DATA_PARTS 32
+
+// The chosen partition. SPIFFS.begin(), the format after a failed mount and SPIFFS.format() (factory reset, also
+// the phone app's) all reach it through its label.
+static const esp_partition_t* data_part;
+
+static DataChoice findDataPartition() {
+  DataPartition parts[MAX_DATA_PARTS];
+  const esp_partition_t* found[MAX_DATA_PARTS];
+  int n = 0;
+  bool all = true;
+  esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, NULL);
+  for (; it; it = esp_partition_next(it)) {   // table order
+    if (n == MAX_DATA_PARTS) { all = false; break; }
+    found[n] = esp_partition_get(it);
+    parts[n] = { found[n]->label, (uint8_t)found[n]->subtype };
+    n++;
+  }
+  esp_partition_iterator_release(it);
+  if (!all) return { PICK_AMBIGUOUS, -1 };   // can't see the whole table: don't guess
+  DataChoice c = choosePartition(parts, n, DATA_PARTITION, DATA_PARTITION_STRICT);
+  if (c.index < 0) return c;
+  // the lookup esp_spiffs_init() does with a label (first data partition with it, any subtype) must lead back here
+  if (esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, found[c.index]->label) !=
+      found[c.index])
+    return { PICK_AMBIGUOUS, -1 };
+  data_part = found[c.index];
+  return c;
+}
+
+static void dataPartitionStop(PickResult why) {   // nothing was mounted or changed
+  switch (why) {
+    case PICK_MISSING:
+      uiStorageAlert("No data partition", "The partition table has no", "SPIFFS data partition.",
+                     "Nothing was changed.", false);
+      break;
+    case PICK_AMBIGUOUS:
+      uiStorageAlert("Which data partition?", "None is clearly MeshCore's.", "Label MeshCore's",
+                     "\"" DATA_PARTITION "\". Nothing changed.", false);
+      break;
+    case PICK_NAMED_MISSING:
+      uiStorageAlert("No \"" DATA_PARTITION "\" partition", "This build uses only the data",
+                     "partition with that label.", "Nothing was changed.", false);
+      break;
+    default:   // PICK_NAMED_NOT_SPIFFS, PICK_NAMED_TWICE
+      uiStorageAlert("Bad \"" DATA_PARTITION "\" partition", "It must exist once, with", "subtype spiffs.",
+                     "Nothing was changed.", false);
+      break;
+  }
+  powerOff();
+}
+
 void setup() {
   if (esp_reset_reason() == ESP_RST_DEEPSLEEP && soft_off) {
     if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {   // still off: put the GPS back to sleep
@@ -253,12 +316,14 @@ void setup() {
   Serial.begin(115200);
   board.begin();
   // the splash uses the saved colour scheme; only the first boot (formatting, ~22 s) shows it before prefs exist
-  bool fs_ok = SPIFFS.begin(false);
+  DataChoice data = findDataPartition();
+  bool fs_ok = data.index >= 0 && SPIFFS.begin(false, "/spiffs", 10, data_part->label);
   if (fs_ok) prefsLoad();
   themeApply();
   uiSplash();
+  if (data.index < 0) dataPartitionStop(data.result);
   if (!fs_ok) {
-    SPIFFS.begin(true);   // formats the data partition
+    SPIFFS.begin(true, "/spiffs", 10, data_part->label);   // formats the data partition (the chosen one only)
     prefsLoad();
   }
 
