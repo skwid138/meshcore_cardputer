@@ -288,7 +288,7 @@ static void dataPartitionStop(PickResult why) {   // nothing was mounted or chan
                      "Nothing was changed.", false);
       break;
     case PICK_AMBIGUOUS:
-      uiStorageAlert("Which data partition?", "Several SPIFFS partitions.", "Label MeshCore's",
+      uiStorageAlert("Which data partition?", "None is clearly MeshCore's.", "Label MeshCore's",
                      "\"" DATA_PARTITION "\". Nothing changed.", false);
       break;
     case PICK_NAMED_MISSING:
