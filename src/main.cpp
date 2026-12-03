@@ -12,10 +12,13 @@
 #include "ui.h"
 #include "wardrive.h"
 #include "data_guard.h"
+#include "identity_fence.h"
 
 // Same objects and setup order as MeshCore's companion_radio main.cpp: the official engine serves the phone app
-// over Bluetooth, and the device UI (ChatClient + ui) is its listener.
-DataStore store(SPIFFS, rtc_clock);
+// over Bluetooth, and the device UI (ChatClient + ui) is its listener. MeshCore's store reaches the data volume
+// through a fence that keeps it from replacing an identity the boot check found (identity_fence.h).
+static FencedVolume data_volume;
+DataStore store(data_volume, rtc_clock);
 StdRNG fast_rng;
 SimpleMeshTables tables;
 MyMesh the_mesh(radio_driver, fast_rng, rtc_clock, tables, store);
@@ -278,9 +281,6 @@ static bool recoverData() {
   return SPIFFS.begin(true);   // formats the data partition
 }
 
-// MeshCore's identity file (DataStore: IdentityStore(fs, "/identity"), name "_main").
-#define IDENTITY_FILE "/identity/_main.id"
-
 // Read-only: the volume's file list, then the identity file read the way MeshCore reads it. seen gets its bytes.
 static IdentityStep identityCheck(uint8_t seen[IDENTITY_FILE_SIZE]) {
   IdentityFacts f = { false, 0, false, false, -1, -1 };
@@ -336,22 +336,34 @@ static IdentityStep identityGuard(uint8_t seen[IDENTITY_FILE_SIZE]) {
   return step;
 }
 
-// MyMesh::begin() reads the identity file again. If that read failed after ours succeeded (a flash fault in between),
-// it has already saved a new identity over the file: write back the one read before, and stop.
-static void identityRecheck(IdentityStep step, uint8_t seen[IDENTITY_FILE_SIZE]) {
-  if (identityReplaced(step, seen, the_mesh.self_id.pub_key)) {
-    File f = SPIFFS.open(IDENTITY_FILE, "w");
-    if (f) f.write(seen, IDENTITY_FILE_SIZE);
-    f.close();
-    uint8_t back[IDENTITY_FILE_SIZE];
-    bool ok = identityCheck(back) == ID_LOAD && memcmp(back, seen, IDENTITY_FILE_SIZE) == 0;
-    memset(back, 0, sizeof(back));
-    memset(seen, 0, IDENTITY_FILE_SIZE);
-    uiStorageAlert("Identity read failed", "MeshCore made a new one.", ok ? "The old one was put back." :
-                   "Putting the old one back", ok ? "Turn on again." : "failed.", false);
-    powerOff();
-  }
-  memset(seen, 0, IDENTITY_FILE_SIZE);   // a private key: no copy left on the stack
+static void wipe(void* p, size_t n) {   // volatile, so the compiler can't drop it as a dead store
+  volatile uint8_t* b = (volatile uint8_t*)p;
+  while (n--) *b++ = 0;
+}
+
+// Right after MyMesh::begin(), before the radio or Bluetooth use the identity: the file must hold exactly the identity
+// MeshCore runs with, and for a loaded one, what the check read. Otherwise MeshCore's own read failed after ours (its
+// save of a new identity was refused, so the file is as it was), or a new identity didn't save: stop. Nothing has
+// been sent by then. Read-only.
+static void identitySettle(IdentityStep step, uint8_t seen[IDENTITY_FILE_SIZE]) {
+  uint8_t now[IDENTITY_FILE_SIZE], prv_pub[IDENTITY_FILE_SIZE], running[IDENTITY_FILE_SIZE];
+  IdentityStep now_step = identityCheck(now);
+  the_mesh.self_id.writeTo(prv_pub, sizeof(prv_pub));   // private key (64), then public key (32)
+  memcpy(running, prv_pub + 64, IDENTITY_PUB_SIZE);     // to file order: public key, then private key
+  memcpy(running + IDENTITY_PUB_SIZE, prv_pub, 64);
+  bool ok = identitySettled(step, seen, now_step, now, running);
+  wipe(now, sizeof(now));   // private keys: no copies left on the stack
+  wipe(prv_pub, sizeof(prv_pub));
+  wipe(running, sizeof(running));
+  wipe(seen, IDENTITY_FILE_SIZE);
+  if (ok) return;
+  if (step == ID_LOAD)
+    uiStorageAlert("Identity read failed", "MeshCore didn't load it.", "It was kept as is and", "nothing was sent.",
+                   false);
+  else
+    uiStorageAlert("Identity not saved", "The new one didn't read", "back. Nothing was sent;", "turn on to retry.",
+                   false);
+  powerOff();
 }
 
 void setup() {
@@ -387,9 +399,12 @@ void setup() {
   gpsApply();
   int mv = board.getBattMilliVolts();   // turned on with an empty battery (under 2.5 V = no battery reading)
   if (mv > 2500 && mv < BATT_EMPTY_MV + 50) powerOffScreen(true);
+  data_volume.attach(NULL);   // the label-less mount above: the first SPIFFS partition
+  data_volume.identityWritable(identityWritable(id_step));
   store.begin();
   the_mesh.begin();
-  identityRecheck(id_step, id_seen);
+  data_volume.identityWritable(false);   // and from here on, for good
+  identitySettle(id_step, id_seen);
   migrateOldData();
   msgsLoad();
   quickLoad();

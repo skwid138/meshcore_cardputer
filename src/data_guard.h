@@ -17,6 +17,10 @@ DataProbe probeData(ReadFlash read, uint32_t size);
 bool formatNeedsOwner(bool found, DataProbe probe);              // show the format warning
 bool shouldFormat(bool found, DataProbe probe, bool owner_agreed);
 
+#define IDENTITY_FILE      "/identity/_main.id"   // MeshCore's (DataStore: IdentityStore(fs, "/identity"), "_main")
+#define IDENTITY_FILE_SIZE 96   // public key (32), then the private key (64) (mesh::LocalIdentity::writeTo)
+#define IDENTITY_PUB_SIZE  32
+
 // Before MeshCore loads its identity. MyMesh::begin() makes and saves a new one, without asking, whenever
 // /identity/_main.id doesn't exist, won't open or reads back short of 96 bytes. These facts come from read-only
 // checks made before anything writes to the volume (main.cpp identityCheck).
@@ -39,9 +43,16 @@ enum IdentityStep {
 };
 IdentityStep identityStep(const IdentityFacts& f);
 
-// After MyMesh::begin(), which reads the identity file again: a public key other than the one read before means its
-// read failed after ours succeeded (a fault in between), and it has already saved a new identity over the file.
-bool identityReplaced(IdentityStep step, const uint8_t* seen, const uint8_t* loaded_pub);
+// While MeshCore starts (MyMesh::begin()), its file operations go through a fence (identity_fence.h). It may write
+// its identity file only when a new identity is expected: the first boot, or the owner agreed to replace the old
+// one. With a loaded identity, a save can only follow its own read failing after the check's (a fault in between):
+// refusing it keeps the file as it is, where MeshCore would otherwise save a new identity over it.
+bool identityWritable(IdentityStep step);
+// For each operation through the fence: an open with mode, or a remove or rename (mode NULL). True = refuse it.
+bool fenceRefuses(bool writable, const char* path, const char* mode);
 
-#define IDENTITY_FILE_SIZE 96   // public key + private key (mesh::LocalIdentity::writeTo)
-#define IDENTITY_PUB_SIZE  32   // the file starts with the public key
+// After MyMesh::begin(), before the radio or Bluetooth use the identity: the file must now hold exactly the identity
+// MeshCore runs with (running, in file order: public key, then private key) and, for a loaded identity, the bytes
+// the check read before (seen). now_step and now_file come from the same read-only check, made again. False = stop.
+bool identitySettled(IdentityStep step, const uint8_t* seen, IdentityStep now_step, const uint8_t* now_file,
+                     const uint8_t* running);

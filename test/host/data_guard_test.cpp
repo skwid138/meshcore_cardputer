@@ -171,30 +171,81 @@ static void testIdentityStep() {
   CHECK(identityStep(unlisted()) == ID_UNKNOWN);
 }
 
-// ---- after MeshCore's begin(), which read the identity file again ----
+// ---- synthetic identities ----
 
-static void testIdentityReplaced() {
-  uint8_t seen[IDENTITY_FILE_SIZE], pub[IDENTITY_PUB_SIZE];
-  for (int i = 0; i < IDENTITY_FILE_SIZE; i++) seen[i] = (uint8_t)(i * 7 + 1);
-  memcpy(pub, seen, sizeof(pub));   // the file starts with the public key
-  CHECK(!identityReplaced(ID_LOAD, seen, pub));   // MeshCore loaded what was read before
+static void identityBytes(uint8_t file[IDENTITY_FILE_SIZE], uint8_t a, uint8_t b) {   // 96 made-up bytes
+  for (int i = 0; i < IDENTITY_FILE_SIZE; i++) file[i] = (uint8_t)(a + i * 3 + (i >= 48 ? b : 0));
+}
 
-  pub[IDENTITY_PUB_SIZE - 1] ^= 0x01;   // its read failed after ours and it saved a new identity
-  CHECK(identityReplaced(ID_LOAD, seen, pub));
-  pub[IDENTITY_PUB_SIZE - 1] ^= 0x01;
-  pub[0] ^= 0x80;
-  CHECK(identityReplaced(ID_LOAD, seen, pub));
+// ---- while MeshCore starts: the fence on its identity writes ----
 
-  // only a loaded identity can be replaced behind the check's back: in every other case a new one was expected
+static void testFence() {
+  CHECK(!identityWritable(ID_LOAD));   // an identity was found and loads: it must not change
   const IdentityStep others[] = { ID_CREATE, ID_TRUNCATED, ID_MISSING, ID_UNREADABLE, ID_UNKNOWN };
-  for (IdentityStep step : others) CHECK(!identityReplaced(step, seen, pub));
+  for (IdentityStep step : others) CHECK(identityWritable(step));   // the first boot, or the owner agreed
+
+  // closed: every way of changing the identity file is refused, reading it isn't
+  const char* writes[] = { "w", "a", "r+", "w+", "a+", "wb" };
+  for (const char* mode : writes) CHECK(fenceRefuses(false, IDENTITY_FILE, mode));
+  CHECK(fenceRefuses(false, IDENTITY_FILE, nullptr));   // remove, rename
+  CHECK(!fenceRefuses(false, IDENTITY_FILE, "r"));
+  CHECK(!fenceRefuses(false, IDENTITY_FILE, "rb"));
+
+  // other files pass, including names that only start or end like it
+  CHECK(!fenceRefuses(false, "/prefs.json", "w"));
+  CHECK(!fenceRefuses(false, "/contacts3", nullptr));
+  CHECK(!fenceRefuses(false, "/identity/_main.id.tmp", "w"));
+  CHECK(!fenceRefuses(false, "/identity/_main.i", "w"));
+  CHECK(!fenceRefuses(false, "/identity", "w"));
+  CHECK(!fenceRefuses(false, nullptr, "w"));
+
+  // open: MeshCore may save the new identity
+  for (const char* mode : writes) CHECK(!fenceRefuses(true, IDENTITY_FILE, mode));
+  CHECK(!fenceRefuses(true, IDENTITY_FILE, nullptr));
+}
+
+// ---- after MeshCore's begin(): does the file hold the identity it runs with? ----
+
+static void testIdentitySettled() {
+  uint8_t seen[IDENTITY_FILE_SIZE], other[IDENTITY_FILE_SIZE], now[IDENTITY_FILE_SIZE], none[IDENTITY_FILE_SIZE] = {};
+  identityBytes(seen, 0x11, 0x22);
+  identityBytes(other, 0x33, 0x44);   // the identity MeshCore makes when its own read fails
+
+  // loaded: MeshCore runs with what the check read, and the file still holds it
+  memcpy(now, seen, sizeof(now));
+  CHECK(identitySettled(ID_LOAD, seen, ID_LOAD, now, seen));
+  // its read failed after ours: it runs with a new identity, whose save the fence refused (file unchanged)
+  CHECK(!identitySettled(ID_LOAD, seen, ID_LOAD, now, other));
+  // ... or that save got through anyway: the file changed along with it
+  CHECK(!identitySettled(ID_LOAD, seen, ID_LOAD, other, other));
+  // the file no longer reads back whole
+  const IdentityStep broken[] = { ID_CREATE, ID_TRUNCATED, ID_MISSING, ID_UNREADABLE, ID_UNKNOWN };
+  for (IdentityStep now_step : broken) CHECK(!identitySettled(ID_LOAD, seen, now_step, now, seen));
+  // any byte of the 96 counts, the last one included
+  now[95] ^= 0x01;
+  CHECK(!identitySettled(ID_LOAD, seen, ID_LOAD, now, seen));
+  memcpy(now, seen, sizeof(now));
+  uint8_t running[IDENTITY_FILE_SIZE];
+  memcpy(running, seen, sizeof(running));
+  running[95] ^= 0x01;
+  CHECK(!identitySettled(ID_LOAD, seen, ID_LOAD, now, running));
+  CHECK(!identitySettled(ID_LOAD, seen, ID_LOAD, running, running));
+
+  // created (first boot, or the owner agreed): the new identity must read back from the file
+  const IdentityStep created[] = { ID_CREATE, ID_TRUNCATED, ID_MISSING, ID_UNREADABLE };
+  for (IdentityStep step : created) {
+    CHECK(identitySettled(step, none, ID_LOAD, other, other));
+    CHECK(!identitySettled(step, none, ID_LOAD, seen, other));   // the file holds another one (the old)
+    for (IdentityStep now_step : broken) CHECK(!identitySettled(step, none, now_step, other, other));   // not saved
+  }
 }
 
 int main() {
   testProbe();
   testFormatDecision();
   testIdentityStep();
-  testIdentityReplaced();
+  testFence();
+  testIdentitySettled();
   if (failures) {
     printf("%d check(s) failed\n", failures);
     return 1;

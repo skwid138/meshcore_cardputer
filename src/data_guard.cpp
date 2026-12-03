@@ -44,6 +44,18 @@ IdentityStep identityStep(const IdentityFacts& f) {
   return f.files == 0 ? ID_CREATE : ID_MISSING;
 }
 
-bool identityReplaced(IdentityStep step, const uint8_t* seen, const uint8_t* loaded_pub) {
-  return step == ID_LOAD && memcmp(seen, loaded_pub, IDENTITY_PUB_SIZE) != 0;
+bool identityWritable(IdentityStep step) {
+  return step != ID_LOAD;   // the other steps reach MeshCore only on the first boot or with the owner's agreement
+}
+
+bool fenceRefuses(bool writable, const char* path, const char* mode) {
+  if (writable || !path || strcmp(path, IDENTITY_FILE) != 0) return false;   // MeshCore names it exactly so
+  return !mode || strpbrk(mode, "wa+") != NULL;   // write, append or update ("w" truncates at once), remove, rename
+}
+
+bool identitySettled(IdentityStep step, const uint8_t* seen, IdentityStep now_step, const uint8_t* now_file,
+                     const uint8_t* running) {
+  if (now_step != ID_LOAD) return false;   // no whole identity on the volume now
+  if (memcmp(now_file, running, IDENTITY_FILE_SIZE) != 0) return false;   // MeshCore runs with another one
+  return step != ID_LOAD || memcmp(seen, running, IDENTITY_FILE_SIZE) == 0;   // and a loaded one is the one read
 }

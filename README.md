@@ -75,7 +75,8 @@ error), MeshCore shows what it found and formats only after you press **F** twic
 or pressed before the screen appears don't count); any other key powers off and keeps everything. A blank partition (a
 fresh install) is still set up automatically. The node's identity is read before MeshCore loads it: if it is missing
 next to other files, cut short or unreadable, MeshCore asks the same way before creating a new one, and powering off
-keeps the old file.
+keeps the old file. Once an identity has loaded, MeshCore can't replace it while starting, and if the identity it runs
+with isn't the one on file, it stops before the radio or Bluetooth use it.
 
 ## Using it
 
