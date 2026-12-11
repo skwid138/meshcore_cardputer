@@ -1,0 +1,229 @@
+#include <string.h>
+#include "sent_msgs.h"
+
+// ---- outgoing records
+
+// FNV-1a over the record's text (bounded: a record loaded from flash is not trusted to hold a NUL)
+uint32_t msgTextHash(const Msg& m) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < sizeof(m.text) && m.text[i]; i++) {
+    h ^= (uint8_t)m.text[i];
+    h *= 16777619u;
+  }
+  return h;
+}
+
+static bool isSent(const Msg& m, const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash) {
+  return m.out && m.sender_ts == sender_ts && memcmp(m.conv, conv, CONV_ID_LEN) == 0 && msgTextHash(m) == text_hash;
+}
+
+Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash) {
+  for (int i = msgCount() - 1; i >= 0; i--) {
+    if (isSent(*msgAt(i), conv, sender_ts, text_hash)) return msgAt(i);
+  }
+  return NULL;
+}
+
+// Attempts 4 and up expect the same ACKs as 0-3 (MeshCore hashes attempt & 3; the app makes up to 8): one entry each.
+void expectAck(SentState& st, const Msg& m) {
+  if (m.ack == 0) return;   // 0 marks a free entry
+  uint32_t h = msgTextHash(m);
+  for (int a = 0; a < MAX_SENT_ACKS; a++) {
+    const SentAck& sa = st.acks[a];
+    if (sa.ack == m.ack && sa.sender_ts == m.sender_ts && sa.text_hash == h &&
+        memcmp(sa.conv, m.conv, CONV_ID_LEN) == 0) return;
+  }
+  SentAck& sa = st.acks[st.ack_next];
+  st.ack_next = (st.ack_next + 1) % MAX_SENT_ACKS;
+  sa.ack = m.ack;
+  sa.sender_ts = m.sender_ts;
+  sa.text_hash = h;
+  memcpy(sa.conv, m.conv, CONV_ID_LEN);
+}
+
+static bool sameMessage(const SentAck& a, const SentAck& b) {
+  return a.sender_ts == b.sender_ts && a.text_hash == b.text_hash && memcmp(a.conv, b.conv, CONV_ID_LEN) == 0;
+}
+
+// An ACK may belong to any attempt, and over many flood hops it can arrive after a retry or after giving up. It marks
+// every record of its message: the same message logged twice (typed here and sent by the app in the same second)
+// went on air as the same packet, so the ACK is for both. An ACK doesn't say who sent it, and its value doesn't
+// depend on the recipient: the same text sent to two contacts in the same second expects the same ACK from both.
+// Such an ACK marks neither, and both entries are dropped, so no later copy of it can mark the wrong one.
+bool ackRecv(SentState& st, uint32_t ack) {
+  if (ack == 0) return false;   // 0 marks a free entry
+  int first = -1;
+  bool ambiguous = false;
+  for (int a = 0; a < MAX_SENT_ACKS; a++) {
+    if (st.acks[a].ack != ack) continue;
+    if (first < 0) first = a;
+    else if (!sameMessage(st.acks[first], st.acks[a])) ambiguous = true;
+  }
+  if (first < 0) return false;
+  if (ambiguous) {
+    for (int a = 0; a < MAX_SENT_ACKS; a++) if (st.acks[a].ack == ack) st.acks[a].ack = 0;
+    return true;
+  }
+  SentAck& sa = st.acks[first];
+  bool changed = false;
+  for (int i = 0; i < msgCount(); i++) {
+    Msg* m = msgAt(i);
+    if (m->status != ST_ACKED && isSent(*m, sa.conv, sa.sender_ts, sa.text_hash)) {
+      m->status = ST_ACKED;
+      changed = true;
+    }
+  }
+  if (changed) {
+    msgsChanged();
+    msg_seq++;   // redraw
+  }
+  sa.ack = 0;   // the same ACK can arrive more than once
+  return true;
+}
+
+static bool echoIs(const SentState& st, const Msg& m, uint32_t text_hash) {
+  return st.echo_ts == m.sender_ts && st.echo_text_hash == text_hash && memcmp(st.echo_conv, m.conv, CONV_ID_LEN) == 0;
+}
+
+// Its hash is taken when it is transmitted. While other channel packets of ours are queued too, which transmission is
+// which can't be told (the send queue goes by priority, and drops packets when full): repeats are then not counted
+// until the queue has emptied. The same message again (an app retry) is the same packet.
+void echoArm(SentState& st, const Msg* m) {
+  if (st.echo_queued < 255) st.echo_queued++;
+  if (!m) {   // a packet that isn't the latest message
+    st.echo_mixed = true;
+    if (st.echo == ECHO_WAIT_TX) st.echo = ECHO_OFF;
+    return;
+  }
+  uint32_t h = msgTextHash(*m);
+  if (!echoIs(st, *m, h)) {
+    if (st.echo_queued > 1) st.echo_mixed = true;
+    st.echo_ts = m->sender_ts;
+    st.echo_text_hash = h;
+    memcpy(st.echo_conv, m->conv, CONV_ID_LEN);
+  } else if (st.echo == ECHO_COUNT) {
+    return;   // its hash is known already
+  }
+  st.echo = st.echo_mixed ? ECHO_OFF : ECHO_WAIT_TX;
+}
+
+void echoTx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]) {
+  if (st.echo == ECHO_WAIT_TX && !st.echo_mixed) {
+    memcpy(st.echo_hash, hash, ECHO_HASH_LEN);
+    st.echo = ECHO_COUNT;
+  }
+  if (st.echo_queued > 0) st.echo_queued--;
+  if (st.echo_queued == 0) st.echo_mixed = false;
+}
+
+// Every packet of ours has gone out or was dropped: one still waited for will never come
+void echoIdle(SentState& st) {
+  st.echo_queued = 0;
+  st.echo_mixed = false;
+  if (st.echo == ECHO_WAIT_TX) st.echo = ECHO_OFF;
+}
+
+void echoRx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]) {
+  if (st.echo != ECHO_COUNT || memcmp(hash, st.echo_hash, ECHO_HASH_LEN) != 0) return;
+  Msg* m = findSent(st.echo_conv, st.echo_ts, st.echo_text_hash);   // one record per repeat: never counted twice
+  if (!m) return;
+  if (m->attempt < 99) m->attempt++;
+  msgsChanged();
+  msg_seq++;
+}
+
+// ---- the app's sends, seen on the link
+
+static uint32_t le32(const uint8_t* p) {
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+void appCommand(AppCmd& c, const uint8_t* frame, size_t len) {
+  c.len = 0;   // a new read: the previous command has had its reply
+  if (len < 2 || len > APP_FRAME_MAX || frame[1] != APP_TXT_PLAIN) return;
+  bool dm = frame[0] == APP_CMD_SEND_DM && len > APP_DM_TEXT;
+  bool chan = frame[0] == APP_CMD_SEND_CHAN && len >= APP_CHAN_TEXT;
+  if (!dm && !chan) return;
+  memcpy(c.frame, frame, len);
+  c.len = len;
+}
+
+bool appReply(AppCmd& c, const uint8_t* frame, size_t len, AppSend& s) {
+  size_t n = c.len;
+  c.len = 0;   // whatever the engine wrote first was the reply to it
+  if (n == 0 || len == 0) return false;
+  const uint8_t* cmd = c.frame;
+  memset(&s, 0, sizeof(s));
+  s.sender_ts = le32(&cmd[3]);
+  if (cmd[0] == APP_CMD_SEND_DM) {
+    if (frame[0] != APP_RESP_SENT || len != APP_SENT_LEN) return false;
+    s.dm = true;
+    s.attempt = cmd[2];
+    memcpy(s.key, &cmd[7], APP_KEY_LEN);
+    s.ack = le32(&frame[2]);
+    s.text = &cmd[APP_DM_TEXT];
+    const uint8_t* nul = (const uint8_t*)memchr(s.text, 0, n - APP_DM_TEXT);   // the engine sends up to here
+    s.text_len = nul ? (size_t)(nul - s.text) : n - APP_DM_TEXT;
+    return s.text_len <= MSG_TEXT_LEN;   // the engine refuses longer text, so this is just in case
+  }
+  if (frame[0] != APP_RESP_OK || len != 1) return false;
+  s.channel = cmd[2];
+  s.text = &cmd[APP_CHAN_TEXT];
+  s.text_len = n - APP_CHAN_TEXT;
+  return true;
+}
+
+// ---- the app's sends, logged
+
+Msg* logAppSend(SentState& st, const AppSend& s, const uint8_t chan_conv[], const char* node_name, uint32_t now) {
+  uint8_t conv[CONV_ID_LEN];
+  char text[MSG_TEXT_LEN + 1];
+  if (s.dm) {
+    if (s.text_len > MSG_TEXT_LEN) return NULL;
+    conv[0] = CONV_DM;   // as convOfContact
+    memcpy(&conv[1], s.key, APP_KEY_LEN);
+    memcpy(text, s.text, s.text_len);
+    text[s.text_len] = 0;
+  } else {
+    // as it goes on air (BaseChatMesh::sendGroupMessage): "<name>: <text>", the text cut to MAX_TEXT_LEN in all
+    memcpy(conv, chan_conv, CONV_ID_LEN);
+    size_t name_len = 0;
+    while (name_len < MSG_TEXT_LEN - 2 && node_name[name_len]) name_len++;
+    size_t prefix = name_len + 2, len = s.text_len;
+    if (prefix + len > MSG_TEXT_LEN) len = MSG_TEXT_LEN - prefix;
+    memcpy(text, node_name, name_len);
+    text[name_len] = ':';
+    text[name_len + 1] = ' ';
+    memcpy(&text[prefix], s.text, len);
+    text[prefix + len] = 0;   // a NUL in the text ends it here as it does for every receiver
+  }
+
+  Msg* m = NULL;
+  for (int i = msgCount() - 1; i >= 0 && !m; i--) {
+    Msg* d = msgAt(i);
+    if (d->out == OUT_APP && d->sender_ts == s.sender_ts && memcmp(d->conv, conv, CONV_ID_LEN) == 0 &&
+        strncmp(d->text, text, sizeof(d->text)) == 0) m = d;
+  }
+  if (m) {   // the app sent it again: still one message. Its status stays (an ACKed one stays ACKed)
+    if (s.dm) {
+      m->attempt = s.attempt;
+      m->ack = s.ack;
+      msgsChanged();
+    }
+  } else {
+    m = msgAdd();
+    memcpy(m->conv, conv, CONV_ID_LEN);
+    m->ts = now;
+    m->sender_ts = s.sender_ts;
+    m->out = OUT_APP;
+    m->status = ST_SENT;
+    if (s.dm) {
+      m->attempt = s.attempt;
+      m->ack = s.ack;
+    }
+    memcpy(m->text, text, strlen(text) + 1);
+  }
+  if (s.dm) expectAck(st, *m);
+  else echoArm(st, m);
+  return m;
+}

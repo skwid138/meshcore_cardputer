@@ -7,6 +7,7 @@
 #include <MyMesh.h>
 #include <helpers/MultiSerialInterface.h>
 #include "store.h"
+#include "sent_msgs.h"
 
 #define DM_MAX_ATTEMPTS   3
 #define MAX_HEARD         8    // recent adverts not added to contacts (auto-add off / contacts full)
@@ -14,9 +15,6 @@
 #define DISCOVER_MILLIS   60000
 enum { CLOCK_NONE, CLOCK_MESH, CLOCK_MANUAL, CLOCK_GPS, CLOCK_APP };
 #define CLOCK_SANE_MIN    1767225600   // 1 Jan 2026: older times come from an unset clock
-
-#define MAX_SENT_ACKS     16   // expected ACKs of recent DM attempts (each attempt has its own)
-struct SentAck { uint32_t ack, sender_ts; uint8_t conv[CONV_ID_LEN]; };
 
 #define MAX_RPT_SNR       32   // last SNR of packets repeaters sent us directly (keyed by path hash)
 struct RptSnr { uint8_t hash[3]; uint8_t len; int8_t snr4; uint32_t at; };
@@ -68,12 +66,7 @@ class ChatClient : public MyMesh::Listener {
   uint8_t clock_src = CLOCK_NONE;
   int32_t clock_offset = 0;   // RTC time - uptime secs, to notice the app setting the clock
   uint32_t disc_tag = 0, disc_until = 0;
-  SentAck sent_acks[MAX_SENT_ACKS];
-  int sent_ack_next = 0;
-  // our latest channel message: its packet hash, to count repeaters echoing it (like the apps' "heard N repeats")
-  uint8_t echo_hash[MAX_HASH_SIZE], echo_conv[CONV_ID_LEN];
-  uint32_t echo_ts = 0;
-  bool echo_wait_tx = false;
+  SentState sent = {};       // expected DM ACKs, our latest channel message's repeats (sent_msgs.h)
   RptSnr rpt_snr[MAX_RPT_SNR];
   int rpt_snr_next = 0;
   PktLog pkt_log[PKT_LOG_SIZE];
@@ -146,6 +139,7 @@ public:
   bool sendAdvert(bool flood);
   bool sendChannel(int channel_idx, const char* text);
   void sendDM(ContactInfo& to, const char* text);
+  void onAppSend(const AppSend& s);   // the phone app sent a text message through us (AppSendTap)
 
   int  joinChannel(const char* name, const uint8_t* secret, int secret_len);   // index, or -1 if full
   void leaveChannel(int idx);

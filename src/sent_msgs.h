@@ -1,0 +1,117 @@
+#pragma once
+// Our outgoing messages in the log: the ACKs our DMs wait for, the repeats of our latest channel message, and the
+// text the phone app sends through this device. No Arduino here, so it is tested on the host (test/host).
+
+#include "msg_log.h"
+
+// ---- outgoing records: DM ACKs and channel repeats
+
+#define MAX_SENT_ACKS  16   // expected ACKs of recent DM attempts (each attempt has its own), oldest overwritten
+#define ECHO_HASH_LEN  8    // MeshCore's MAX_HASH_SIZE: a packet hash, the same at every hop
+
+// A message is known by its conversation, sender timestamp and text: one second can carry several messages. The text
+// is kept as a hash, so two texts with the same hash, conversation and second can't be told apart: an ACK then marks
+// both (accepted: about 2^-32 per such pair).
+struct SentAck { uint32_t ack, sender_ts, text_hash; uint8_t conv[CONV_ID_LEN]; };
+enum { ECHO_OFF, ECHO_WAIT_TX, ECHO_COUNT };
+
+struct SentState {
+  SentAck acks[MAX_SENT_ACKS];
+  int ack_next;
+  // our latest channel message, to count repeaters re-sending it (like the apps' "heard N repeats"): its packet hash
+  // is taken when it is transmitted (echoTx), then received packets with that hash are its repeats
+  uint8_t  echo;          // ECHO_*
+  uint8_t  echo_queued;   // channel packets of ours queued and not transmitted yet
+  bool     echo_mixed;    // ... and not all of them the latest message: a transmission can't be told apart
+  uint8_t  echo_hash[ECHO_HASH_LEN], echo_conv[CONV_ID_LEN];
+  uint32_t echo_ts, echo_text_hash;
+};
+
+uint32_t msgTextHash(const Msg& m);
+Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash);   // newest outgoing record, or NULL
+void expectAck(SentState& st, const Msg& m);     // a DM attempt went out: m.ack is the ACK it expects
+bool ackRecv(SentState& st, uint32_t ack);       // true = one we expected: its message is ACKed (if still logged)
+void echoArm(SentState& st, const Msg* m);       // a channel message was just queued to send (NULL: one not logged)
+void echoTx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]);   // a channel packet of ours was transmitted
+void echoRx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]);   // a channel packet was received
+void echoIdle(SentState& st);                    // the engine has nothing queued to send
+
+// ---- the phone app's sends
+//
+// MeshCore's companion engine sends a text message for the app and tells only the app: MyMesh::handleCmdFrame has
+// no listener callback for it. So the engine's link to the app is watched instead (AppSendTap): a plain text send
+// command from the app, then the engine's reply to that command. Only a reply accepting it logs the message, and
+// whether the reply reaches the app makes no difference (the engine has sent the message either way).
+// Accepted is not delivered: an app DM shows "[ok]" only once its ACK is heard, like ours. The engine transmits it
+// and the app owns its retries, so it is logged as sent, never ST_SENDING (checkDMRetries would send it again).
+
+// The engine's frames: examples/companion_radio/MyMesh.cpp at the pinned MeshCore (companion protocol v14;
+// chat_client.cpp stops the build if the version changes, so these get checked again)
+
+#define APP_FRAME_MAX      176   // MAX_FRAME_SIZE (BaseSerialInterface.h)
+#define APP_CMD_SEND_DM    2     // CMD_SEND_TXT_MSG: [2][txt type][attempt][sender ts:4][key prefix:6][text...]
+#define APP_CMD_SEND_CHAN  3     // CMD_SEND_CHANNEL_TXT_MSG: [3][txt type][channel][sender ts:4][text...], no NUL
+#define APP_DM_TEXT        13    // where a DM command's text starts (the engine needs at least one byte of it)
+#define APP_CHAN_TEXT      7     // where a channel command's text starts
+#define APP_RESP_OK        0     // RESP_CODE_OK: [0], the reply that accepts a channel message
+#define APP_RESP_SENT      6     // RESP_CODE_SENT: [6][flood][expected ack:4][timeout:4], the reply that accepts a DM
+#define APP_SENT_LEN       10
+#define APP_TXT_PLAIN      0     // TXT_TYPE_PLAIN; CLI commands and signed text are not logged
+#define APP_KEY_LEN        6     // the recipient's public key prefix: the engine finds the contact by it
+
+static_assert(APP_KEY_LEN == CONV_ID_LEN - 1, "a DM's conversation id is the recipient's key prefix");
+
+struct AppSend {             // a text message the engine accepted from the app
+  bool     dm;               // else a channel message
+  uint8_t  channel;          // channel message: its channel index
+  uint8_t  attempt;          // DM: the app's attempt number
+  uint8_t  key[APP_KEY_LEN]; // DM: the recipient's public key prefix
+  uint32_t sender_ts;        // the app's timestamp (it goes on air)
+  uint32_t ack;              // DM: the ACK the engine expects
+  const uint8_t* text;       // in the command, which is not NUL-terminated; valid until the next command is read
+  size_t   text_len;         // DM: up to the first NUL, as much as the engine sends
+};
+
+// The app's latest text send command, until the engine replies. The engine handles a command as soon as it reads it,
+// and replies before reading another (MyMesh::checkSerialInterface), so the first frame written after it is its reply.
+struct AppCmd { uint8_t frame[APP_FRAME_MAX]; size_t len; };   // len 0 = none waiting
+
+void appCommand(AppCmd& c, const uint8_t* frame, size_t len);   // every read from the app (len 0: nothing came)
+bool appReply(AppCmd& c, const uint8_t* frame, size_t len, AppSend& s);   // every write to it; true = s was sent
+
+// The engine's link to the app (MeshCore's BaseSerialInterface; a fake one in host tests), passed through unchanged:
+// no frame is added, held back or altered, and every call returns what the app's link returned.
+template <class Link> class AppSendTap : public Link {
+  Link& app;
+  AppCmd cmd = {};
+  void (*sent)(const AppSend& s);
+
+public:
+  AppSendTap(Link& link, void (*on_sent)(const AppSend& s)) : app(link), sent(on_sent) { }
+  void enable() override { app.enable(); }
+  void disable() override { app.disable(); }
+  bool isEnabled() const override { return app.isEnabled(); }
+  bool isConnected() const override { return app.isConnected(); }
+  void loop() override { app.loop(); }
+  bool isWriteBusy() const override { return app.isWriteBusy(); }
+  size_t checkRecvFrame(uint8_t dest[]) override {
+    size_t len = app.checkRecvFrame(dest);
+    appCommand(cmd, dest, len);
+    return len;
+  }
+  size_t writeFrame(const uint8_t src[], size_t len) override {
+    size_t written = app.writeFrame(src, len);   // 0 if Bluetooth is off, disconnected or busy: logged all the same
+    AppSend s;
+    if (appReply(cmd, src, len, s)) sent(s);
+    return written;
+  }
+  // An open MeshCore PR (#3897) adds a virtual writeReplyFrame (a reply goes only to the link that asked). Inherited,
+  // its default would send to every link through writeFrame. Deleted here, it stops the build if the link gains it,
+  // so that it gets forwarded (and its frames tapped) first.
+  size_t writeReplyFrame(const uint8_t src[], size_t len) = delete;
+};
+
+// Logs an accepted app send: a new record, or the same message again (same conversation, sender timestamp and text:
+// an app retry) updated in place, never losing an ACK. chan_conv: a channel message's conversation (convOfChannel);
+// DMs take theirs from the key. node_name: ours, which the engine puts in front of channel text. NULL = not logged.
+Msg* logAppSend(SentState& st, const AppSend& s, const uint8_t chan_conv[], const char* node_name, uint32_t now);

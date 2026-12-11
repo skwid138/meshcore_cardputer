@@ -6,6 +6,12 @@
 
 ChatClient client;
 
+// sent_msgs.cpp reads the engine's send commands and replies, and keeps packet hashes and texts in their sizes: check
+// them in MyMesh.cpp again before moving to another protocol version.
+static_assert(FIRMWARE_VER_CODE == 14, "check the frames sent_msgs.h reads against the new MyMesh.cpp");
+static_assert(MAX_FRAME_SIZE == APP_FRAME_MAX && TXT_TYPE_PLAIN == APP_TXT_PLAIN, "sent_msgs.h frames");
+static_assert(MAX_HASH_SIZE == ECHO_HASH_LEN, "sent_msgs.h packet hash");
+
 void onRadioRx(const uint8_t* raw, int len, float snr) { client.packetIn(raw, len, snr); }
 void onRadioTx(const uint8_t* raw, int len) { client.packetOut(raw, len); }
 
@@ -136,18 +142,10 @@ void ChatClient::packetIn(const uint8_t* raw, int len, float snr) {
     uint8_t hs = pkt.getPathHashSize();
     noteRepeaterSnr(&pkt.path[(hops - 1) * hs], hs, snr);
   }
-  if (pkt.getPayloadType() == PAYLOAD_TYPE_GRP_TXT && echo_ts) {   // a repeater re-sending our channel msg?
+  if (pkt.getPayloadType() == PAYLOAD_TYPE_GRP_TXT && sent.echo == ECHO_COUNT) {   // a repeater re-sending ours?
     uint8_t hash[MAX_HASH_SIZE];
     pkt.calculatePacketHash(hash);   // excludes the path, so it's the same at every hop
-    for (int i = msgCount() - 1; i >= 0 && memcmp(hash, echo_hash, MAX_HASH_SIZE) == 0; i--) {
-      Msg* m = msgAt(i);
-      if (m->out && m->sender_ts == echo_ts && memcmp(m->conv, echo_conv, CONV_ID_LEN) == 0) {
-        if (m->attempt < 99) m->attempt++;
-        msgsChanged();
-        msg_seq++;
-        break;
-      }
-    }
+    echoRx(sent, hash);
   }
   if (!Serial) return;   // USB not connected: don't spend time printing
   Serial.printf("RX %-8s %s hops %d len %d snr %.1f\n", PKT_TYPES[pkt.getPayloadType() & 0x0F],
@@ -157,9 +155,11 @@ void ChatClient::packetIn(const uint8_t* raw, int len, float snr) {
 void ChatClient::packetOut(const uint8_t* raw, int len) {
   mesh::Packet pkt;
   if (!pkt.readFrom(raw, len)) return;
-  if (pkt.getPayloadType() == PAYLOAD_TYPE_GRP_TXT && echo_wait_tx) {   // ours (the app's go out with it unset)
-    pkt.calculatePacketHash(echo_hash);
-    echo_wait_tx = false;
+  // a channel packet of ours (one we forward as a repeater already has a path); its hash identifies its repeats
+  if (pkt.getPayloadType() == PAYLOAD_TYPE_GRP_TXT && pkt.isRouteFlood() && pkt.getPathHashCount() == 0) {
+    uint8_t hash[MAX_HASH_SIZE];
+    pkt.calculatePacketHash(hash);
+    echoTx(sent, hash);
   }
   logPacket(pkt, len, true, 0);
   if (!Serial) return;
@@ -177,6 +177,7 @@ void ChatClient::logStatus() {
 
 void ChatClient::loop() {
   checkDMRetries();
+  if (!the_mesh.hasPendingWork()) echoIdle(sent);   // nothing left to transmit (or dropped)
   testTick();
   if (air_min_count == 0 || millis() - air_min_at >= 60000) {   // TX airtime once a minute, for the last hour
     air_min_at = millis();
@@ -274,26 +275,9 @@ void ChatClient::onChannelMessageRecv(mesh::Packet* pkt, ChannelDetails& channel
   StrHelper::strncpy(m->text, text, sizeof(m->text));
 }
 
-// An ACK may belong to any attempt, and over many flood hops it can arrive after we've retried or given up.
 void ChatClient::onACKRecv(uint32_t ack_crc) {
   if (Serial) Serial.printf("ack %08x\n", (unsigned)ack_crc);
-  for (int a = 0; a < MAX_SENT_ACKS; a++) {
-    SentAck& sa = sent_acks[a];
-    if (sa.ack == 0 || sa.ack != ack_crc) continue;
-    for (int i = msgCount() - 1; i >= 0; i--) {
-      Msg* m = msgAt(i);
-      if (m->out && m->sender_ts == sa.sender_ts && memcmp(m->conv, sa.conv, CONV_ID_LEN) == 0) {
-        if (m->status != ST_ACKED) {
-          m->status = ST_ACKED;
-          msgsChanged();
-          msg_seq++;   // redraw
-        }
-        break;
-      }
-    }
-    sa.ack = 0;
-    return;
-  }
+  ackRecv(sent, ack_crc);   // ours (typed here or sent by the app) or not
 }
 
 // ---- send ----
@@ -315,15 +299,11 @@ bool ChatClient::sendChannel(int channel_idx, const char* text) {
   Msg* m = msgAdd();
   convOfChannel(m->conv, ch.channel);
   m->ts = m->sender_ts = now();
-  m->out = 1;
+  m->out = OUT_DEVICE;
   snprintf(m->text, sizeof(m->text), "%s: %s", node().node_name, text);
   bool ok = the_mesh.sendGroupMessage(m->sender_ts, ch.channel, node().node_name, text, strlen(text));
   m->status = ok ? ST_SENT : ST_FAILED;
-  if (ok) {   // its hash is taken when it's actually transmitted (packetOut)
-    echo_ts = m->sender_ts;
-    memcpy(echo_conv, m->conv, CONV_ID_LEN);
-    echo_wait_tx = true;
-  }
+  if (ok) echoArm(sent, m);   // its hash is taken when it's actually transmitted (packetOut)
   return ok;
 }
 
@@ -331,7 +311,7 @@ void ChatClient::sendDM(ContactInfo& to, const char* text) {
   Msg* m = msgAdd();
   convOfContact(m->conv, to);
   m->ts = m->sender_ts = now();
-  m->out = 1;
+  m->out = OUT_DEVICE;
   StrHelper::strncpy(m->text, text, sizeof(m->text));
   sendDMAttempt(*m, to);
 }
@@ -346,12 +326,26 @@ void ChatClient::sendDMAttempt(Msg& m, ContactInfo& to) {
     m.deadline = millis() + est_timeout;
     if (Serial) Serial.printf("DM attempt %d %s, expect ack %08x, timeout %u ms\n", m.attempt,
                               rc == MSG_SEND_SENT_FLOOD ? "flood" : "direct", (unsigned)m.ack, (unsigned)est_timeout);
-    SentAck& sa = sent_acks[sent_ack_next++ % MAX_SENT_ACKS];
-    sa.ack = m.ack;
-    sa.sender_ts = m.sender_ts;
-    memcpy(sa.conv, m.conv, CONV_ID_LEN);
+    expectAck(sent, m);
   }
   msgsChanged();
+}
+
+// The engine accepted a text message from the phone app and has sent it (AppSendTap): log it as sent by the app. It
+// is never retried from here (not ST_SENDING): the app retries, and a retry updates the same record.
+void ChatClient::onAppSend(const AppSend& s) {
+  uint8_t conv[CONV_ID_LEN] = {};
+  if (!s.dm) {
+    ChannelDetails ch;
+    // a free slot (the app's channel list is out of date) is no conversation here: not logged, but its packet is queued
+    if (!the_mesh.getChannel(s.channel, ch) || !ch.name[0]) {
+      echoArm(sent, NULL);
+      return;
+    }
+    convOfChannel(conv, ch.channel);
+  }
+  Msg* m = logAppSend(sent, s, conv, node().node_name, now());
+  if (m && Serial) Serial.printf("app %s logged, attempt %d\n", s.dm ? "DM" : "channel msg", s.attempt);
 }
 
 void ChatClient::checkDMRetries() {
@@ -509,7 +503,7 @@ void ChatClient::testCollect() {   // what the previous round got
   } else if (test_kind == TEST_ECHO) {
     for (int i = msgCount() - 1; i >= 0; i--) {
       Msg* m = msgAt(i);
-      if (!m->out || m->sender_ts != test_echo_ts || m->conv[0] != CONV_CHANNEL) continue;
+      if (m->out != OUT_DEVICE || m->sender_ts != test_echo_ts || m->conv[0] != CONV_CHANNEL) continue;
       if (m->attempt) { r.ok++; r.count += m->attempt; }
       break;
     }

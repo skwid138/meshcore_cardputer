@@ -18,6 +18,9 @@ SimpleMeshTables tables;
 MyMesh the_mesh(radio_driver, fast_rng, rtc_clock, tables, store);
 MultiSerialInterface interface_manager;
 SerialBLEInterface bluetooth_interface;
+// The engine talks to the app through this: it passes everything through and logs the app's text sends (sent_msgs.h)
+static void appSent(const AppSend& s) { client.onAppSend(s); }
+static AppSendTap<BaseSerialInterface> app_link(interface_manager, appSent);
 
 bool radio_ok = false;
 uint32_t loop_max_ms = 0;
@@ -280,7 +283,7 @@ void setup() {
   else the_mesh.setBLEPin(client.node().ble_pin);
   bluetooth_interface.begin(BLE_NAME_PREFIX, client.node().node_name, the_mesh.getBLEPin());
   interface_manager.addInterface(InterfaceType::Bluetooth, &bluetooth_interface);
-  the_mesh.startInterface(interface_manager);
+  the_mesh.startInterface(app_link);
   bluetoothApply();
   the_mesh.setListener(&client);
 
