@@ -383,28 +383,8 @@ static void keyInbox(const Key& k) {
 // ================================================================ chat
 
 #define MAX_LINES 48
-struct Line { char text[COLS + 1]; uint16_t color; };
 static Line lines[MAX_LINES];   // newest first
-
-// Word-wraps src into lines of COLS chars. Returns the number of lines.
-static int wrap(const char* src, Line out[], int max, uint16_t color) {
-  char s[MAX_TEXT_LEN + 1];
-  toAscii(s, src, MAX_TEXT_LEN);
-  int n = 0, len = strlen(s), pos = 0;
-  while (pos < len && n < max) {
-    int take = len - pos;
-    if (take > COLS) {
-      take = COLS;
-      for (int i = COLS; i > COLS / 2; i--) if (s[pos + i] == ' ') { take = i; break; }
-    }
-    memcpy(out[n].text, &s[pos], take);
-    out[n].text[take] = 0;
-    out[n++].color = color;
-    pos += take;
-    while (s[pos] == ' ') pos++;
-  }
-  return n;
-}
+static_assert(MAX_TEXT_LEN <= WRAP_SRC_MAX, "wrapText() must show a whole message");
 
 // Fills lines[] (newest first) with header + body lines of the open conversation.
 static int buildChatLines(int need) {
@@ -441,8 +421,8 @@ static int buildChatLines(int need) {
       strcpy(st, STATUS[m->status]);
     }
     snprintf(hdr, sizeof(hdr), "%s %s%s", t, sender, st);
-    int k = wrap(hdr, msg_lines, 1, m->status == ST_FAILED ? C_ALERT : C_DIM);
-    k += wrap(body, &msg_lines[k], 11, C_FG);
+    int k = wrapText(hdr, msg_lines, 1, m->status == ST_FAILED ? C_ALERT : C_DIM);
+    k += wrapText(body, &msg_lines[k], 11, C_FG);
     while (k > 0 && n < MAX_LINES) lines[n++] = msg_lines[--k];
   }
   return n;

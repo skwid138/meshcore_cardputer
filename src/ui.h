@@ -2,6 +2,7 @@
 // Pager-style UI: 16px status bar, 6 rows of 8x16 text, 16px key-hint bar. Four colours from a theme.
 
 #include <M5Cardputer.h>
+#include "display_text.h"   // COLS, toAscii()
 
 // Colour schemes (RGB565). Selection is inverse (bg on fg), so any 4-colour scheme works on every screen.
 struct Theme { const char* name; uint16_t bg, fg, dim, alert; };
@@ -20,7 +21,6 @@ void themeApply();
 #define BODY_Y    18
 #define BODY_ROWS 6
 #define HINT_Y    119
-#define COLS      30       // 240 / 8
 
 enum KeyCode { K_NONE, K_CHAR, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_ENTER, K_BACK, K_DEL, K_TAB };
 struct Key { uint8_t code; char ch; bool fn; };
@@ -46,7 +46,6 @@ void drawInput(int row, const char* buf, int rows = 1);
 void toast(const char* text);
 void fmtTime(char* dest, uint32_t ts);
 void fmtAge(char* dest, uint32_t ts);
-void toAscii(char* dest, const char* src, int max_len);
 
 // ui_screens.cpp
 void go(Screen s);

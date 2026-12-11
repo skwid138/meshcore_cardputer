@@ -176,16 +176,6 @@ void fmtAge(char* dest, uint32_t ts) {
   else sprintf(dest, "%ud", (unsigned)(secs / 86400));
 }
 
-// The 8x16 font is ASCII only: show each UTF-8 sequence (emoji etc.) as a single '?'.
-void toAscii(char* dest, const char* src, int max_len) {
-  int n = 0;
-  for (const uint8_t* p = (const uint8_t*)src; *p && n < max_len; p++) {
-    if (*p < 0x80) dest[n++] = (*p < ' ') ? ' ' : *p;
-    else if ((*p & 0xC0) == 0xC0) dest[n++] = '?';   // lead byte; continuation bytes are skipped
-  }
-  dest[n] = 0;
-}
-
 // ---------------------------------------------------------------- input
 
 // Maps Cardputer keys to UI keys. Arrows are Fn + ; . , /  and ` is Esc (back).
