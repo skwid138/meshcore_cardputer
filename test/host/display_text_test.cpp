@@ -681,7 +681,9 @@ static std::string noSpaces(std::string s) {
 static void testSourceLimit() {
   // toAscii() with a byte limit reads src as if it ended there: blocks of exactly the limit, no terminator
   static const char* TEXT[] = { "abcdefgh", "é…😀x", "\xF0\x9F\x98\x80\xF0\x9F", "\xE2\x80\xA6\xE2\x80\xA6\xE2",
-                                "£°½\xC3", "\x80\xC0\xE0\xA0\x80" };
+                                "£°½\xC3", "\x80\xC0\xE0\xA0\x80",
+                                "\U0001F1E9\U0001F1EA\U0001F1FA\U0001F1F8x",   // flags: a pair is read under the limit too
+                                "\U0001F1E9\U0001F1EA\U0001F1FA" };
   for (const char* t : TEXT) {
     for (int lim = 1; lim <= (int)strlen(t); lim++) {
       char* h = (char*)malloc(lim);
