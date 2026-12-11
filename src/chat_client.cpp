@@ -299,6 +299,7 @@ void ChatClient::onACKRecv(uint32_t ack_crc) {
 // ---- send ----
 
 bool ChatClient::sendAdvert(bool flood) {
+  if (!radio_status.ready()) return false;
   if (flood) return the_mesh.advert();
   mesh::Packet* pkt = node().advert_loc_policy == ADVERT_LOC_SHARE   // as the engine's flood advert
       ? the_mesh.createSelfAdvert(node().node_name, sensors.node_lat, sensors.node_lon)
@@ -310,7 +311,7 @@ bool ChatClient::sendAdvert(bool flood) {
 
 bool ChatClient::sendChannel(int channel_idx, const char* text) {
   ChannelDetails ch;
-  if (!the_mesh.getChannel(channel_idx, ch)) return false;
+  if (!radio_status.ready() || !the_mesh.getChannel(channel_idx, ch)) return false;
 
   Msg* m = msgAdd();
   convOfChannel(m->conv, ch.channel);
@@ -327,13 +328,19 @@ bool ChatClient::sendChannel(int channel_idx, const char* text) {
   return ok;
 }
 
-void ChatClient::sendDM(ContactInfo& to, const char* text) {
+bool ChatClient::sendDM(ContactInfo& to, const char* text) {
+  if (!radio_status.ready()) return false;
   Msg* m = msgAdd();
   convOfContact(m->conv, to);
   m->ts = m->sender_ts = now();
   m->out = 1;
   StrHelper::strncpy(m->text, text, sizeof(m->text));
   sendDMAttempt(*m, to);
+  return true;
+}
+
+bool ChatClient::shareContact(ContactInfo& c) {
+  return radio_status.ready() && the_mesh.shareContactZeroHop(c);
 }
 
 void ChatClient::sendDMAttempt(Msg& m, ContactInfo& to) {
@@ -437,7 +444,8 @@ bool ChatClient::addHeard(int i) {
 
 // ---- repeater discovery (same request as companion_radio's discover screen, but with full keys) ----
 
-void ChatClient::startDiscovery() {
+bool ChatClient::startDiscovery() {
+  if (!radio_status.ready()) return false;
   uint8_t data[6];
   data[0] = CTL_TYPE_NODE_DISCOVER_REQ;   // low bit 0 = reply with full public key
   data[1] = 1 << ADV_TYPE_REPEATER;       // filter: repeaters
@@ -447,6 +455,7 @@ void ChatClient::startDiscovery() {
   disc_until = millis() + DISCOVER_MILLIS;
   mesh::Packet* pkt = the_mesh.createControlData(data, sizeof(data));
   if (pkt) the_mesh.sendZeroHop(pkt);
+  return true;
 }
 
 bool ChatClient::addDiscovered(int i) {
@@ -473,7 +482,7 @@ bool ChatClient::addDiscovered(int i) {
 #define TEST_TAIL_MS     20000   // after the last send: replies and echoes still arriving
 
 bool ChatClient::startTest(int kind, int chan) {
-  if (test_kind >= 0 || kind == TEST_TRACE) return false;
+  if (!radio_status.ready() || test_kind >= 0 || kind == TEST_TRACE) return false;
   TestResult& r = tests[kind];
   memset(&r, 0, sizeof(r));
   r.state = TS_RUNNING;
@@ -547,7 +556,7 @@ void ChatClient::testTick() {
 // Path: our stored path to the repeater, the repeater, then the same way back. 1-byte hashes (as the app's
 // default trace). Each node on it adds the SNR it heard the packet with; the last hop's transmission reaches us.
 bool ChatClient::startTrace(const ContactInfo& c) {
-  if (test_kind >= 0 || c.out_path_len == OUT_PATH_UNKNOWN) return false;
+  if (!radio_status.ready() || test_kind >= 0 || c.out_path_len == OUT_PATH_UNKNOWN) return false;
   int hs = (c.out_path_len >> 6) + 1, n = c.out_path_len & 63;
   if (2 * n + 1 > TRACE_MAX_HOPS) return false;
   uint8_t path[TRACE_MAX_HOPS];
