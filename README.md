@@ -86,7 +86,8 @@ Destructive actions (delete, leave, factory reset) need their key pressed twice.
 
 - **Chat:** just type; `Enter` sends. `Fn+;` `Fn+.` scroll the history. In a channel, `Fn+R` starts an `@[name]`
   reply to the latest sender (again for the one before). DMs show `[..]` waiting, `[ok]` delivered, `[x]` failed
-  after 3 tries; channel messages show `[heard N]` when repeaters re-send them.
+  after 3 tries (one sent from the phone app shows no mark until `[ok]`: the app does its retries); channel messages
+  show `[heard N]` when repeaters re-send them.
 - **Quick replies:** `Enter` on an empty line lists them; `1`–`8` (or `;` `.` and `Enter`) puts one in the
   compose line, `Enter` sends it. `0` **My location** adds a `geo:` link with your GPS position (it waits for a
   fix if the last one is old; `` ` `` cancels). Edit them in SET > **Quick replies** (`Enter` edit or add, `Del`
@@ -128,9 +129,9 @@ computer, `python3 scripts/wardrive_kml.py wd-*.csv` makes a map for Google Eart
 repeaters with a known location).
 
 **Phone app:** in the MeshCore app, connect to `MeshCore-<your name>` and enter the **App PIN** from 5 SET (new
-each boot unless you set one in the app). Messages you send from the app show in the Cardputer's history too (a DM
-gets `[ok]` once the Cardputer hears its ACK); messages typed on the Cardputer don't show in the app. Incoming ones
-show on both.
+each boot unless you set one in the app). Messages you send from the app are kept in the Cardputer's history too
+(its 96 messages; a DM gets `[ok]` once the Cardputer hears its ACK); messages typed on the Cardputer don't show in
+the app. Incoming ones show on both.
 
 Tips: press G0 once after setup so others can add you. A channel message stuck at `[sent]` wasn't heard re-sent
 by any repeater. Indoors, repeaters often can't hear you: try a window or outdoors. Change the time zone in SET

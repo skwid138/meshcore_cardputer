@@ -52,8 +52,9 @@ repeaters hear them · two friends DMing with delivery confirmation · phone-app
   The phone app's GPS switch (custom var `gps`) maps to it: off = off, on = clock or location (location from off).
 - **Clock:** no RTC chip: GPS → phone app → two agreeing mesh senders → manual. `--:--` until set.
 - **Phone app:** the official MeshCore app pairs as with any companion radio (`MeshCore-<name>`, 6-digit PIN,
-  random each boot unless set from the app); shares contacts, channels and node settings. Messages sent from one
-  side don't appear in the other's history; incoming ones show on both.
+  random each boot unless set from the app); shares contacts, channels and node settings. Messages sent from the
+  app also appear in the device's history (once the engine accepts them); messages typed on the device don't appear
+  in the app's. Incoming ones show on both.
 - **UI:** four-colour schemes (default amber `#FF9500` / dim `#7A4800` on black; also green, VFD, red, blue LCD,
   LCD, paper), alert colour only for errors, 8×16 font, 16 px status bar · 6 rows · 16 px hint bar; tabs `1 MSG`
   `2 CON` `3 RPT` `4 RAD` `5 SET` (`6 TST` optional); typing in a chat goes straight to the compose line.
