@@ -18,7 +18,7 @@ struct Msg {
   uint32_t ack;         // expected ACK crc (outgoing DM)
   uint32_t deadline;    // millis() when the current DM attempt times out
   uint8_t  conv[CONV_ID_LEN];
-  uint8_t  out;         // 0 = received, else sent by us: OUT_DEVICE or OUT_APP (every release reads it as a bool)
+  uint8_t  out;         // 0 = received, else sent by us: OUT_DEVICE or OUT_APP (v0.5.0 and older read it as a bool)
   uint8_t  status;      // ST_*
   uint8_t  attempt;      // outgoing DM: retry number. Outgoing channel msg: repeaters heard re-sending it
   uint8_t  unread;
@@ -26,9 +26,11 @@ struct Msg {
 };
 
 // /msgs is these records, raw, with no header: the layout is frozen (every release since v0.2.0 reads these bytes).
-static_assert(sizeof(Msg) == 188 && offsetof(Msg, conv) == 16 && offsetof(Msg, out) == 23 &&
+static_assert(sizeof(Msg) == 188 && offsetof(Msg, sender_ts) == 4 && offsetof(Msg, ack) == 8 &&
+              offsetof(Msg, deadline) == 12 && offsetof(Msg, conv) == 16 && offsetof(Msg, out) == 23 &&
               offsetof(Msg, status) == 24 && offsetof(Msg, attempt) == 25 && offsetof(Msg, unread) == 26 &&
-              offsetof(Msg, text) == 27, "Msg's layout is frozen: a new layout goes to a new file");
+              offsetof(Msg, text) == 27 && sizeof(((Msg*)0)->text) == 161,
+              "Msg's layout is frozen: a new layout goes to a new file");
 
 extern uint32_t msg_seq;    // bumps on any message change (UI redraws)
 extern uint32_t msg_added;  // bumps on every new message (UI notifies)

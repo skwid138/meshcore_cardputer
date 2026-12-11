@@ -79,15 +79,9 @@ struct AppCmd { uint8_t frame[APP_FRAME_MAX]; size_t len; };   // len 0 = none w
 void appCommand(AppCmd& c, const uint8_t* frame, size_t len);   // every read from the app (len 0: nothing came)
 bool appReply(AppCmd& c, const uint8_t* frame, size_t len, AppSend& s);   // every write to it; true = s was sent
 
-template <class T> constexpr auto hasWriteReplyFrame(int) -> decltype(&T::writeReplyFrame, bool()) { return true; }
-template <class T> constexpr bool hasWriteReplyFrame(long) { return false; }
-
 // The engine's link to the app (MeshCore's BaseSerialInterface; a fake one in host tests), passed through unchanged:
 // no frame is added, held back or altered, and every call returns what the app's link returned.
 template <class Link> class AppSendTap : public Link {
-  // A newer link has writeReplyFrame (MeshCore PR #3897: a reply goes to the link that asked). Inherited, it would
-  // send to every link: it must be forwarded (and its frames tapped) before moving to that MeshCore.
-  static_assert(!hasWriteReplyFrame<Link>(0), "AppSendTap: forward and tap writeReplyFrame");
   Link& app;
   AppCmd cmd = {};
   void (*sent)(const AppSend& s);
@@ -111,6 +105,10 @@ public:
     if (appReply(cmd, src, len, s)) sent(s);
     return written;
   }
+  // An open MeshCore PR (#3897) adds a virtual writeReplyFrame (a reply goes only to the link that asked). Inherited,
+  // its default would send to every link through writeFrame. Deleted here, it stops the build if the link gains it,
+  // so that it gets forwarded (and its frames tapped) first.
+  size_t writeReplyFrame(const uint8_t src[], size_t len) = delete;
 };
 
 // Logs an accepted app send: a new record, or the same message again (same conversation, sender timestamp and text:

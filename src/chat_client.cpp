@@ -299,7 +299,7 @@ bool ChatClient::sendChannel(int channel_idx, const char* text) {
   Msg* m = msgAdd();
   convOfChannel(m->conv, ch.channel);
   m->ts = m->sender_ts = now();
-  m->out = 1;
+  m->out = OUT_DEVICE;
   snprintf(m->text, sizeof(m->text), "%s: %s", node().node_name, text);
   bool ok = the_mesh.sendGroupMessage(m->sender_ts, ch.channel, node().node_name, text, strlen(text));
   m->status = ok ? ST_SENT : ST_FAILED;
@@ -311,7 +311,7 @@ void ChatClient::sendDM(ContactInfo& to, const char* text) {
   Msg* m = msgAdd();
   convOfContact(m->conv, to);
   m->ts = m->sender_ts = now();
-  m->out = 1;
+  m->out = OUT_DEVICE;
   StrHelper::strncpy(m->text, text, sizeof(m->text));
   sendDMAttempt(*m, to);
 }
