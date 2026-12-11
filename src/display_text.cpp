@@ -12,8 +12,9 @@
 //  - ¼ ½ ¾ -> .25 .5 .75: CLDR's " 1/2" is 4 chars, and "1/2" alone would make "1½" read as "11/2";
 //  - added where CLDR has nothing: ¢ ¥ £ € ° µ ª º · ´ ¦, bullets, arrows, ≤ ≥ ≠ ≈ ∼ ∗, ‽, ℠ ™, subscript digits,
 //    superscript digits and signs (^2, one '^' per run: "10^12", not "1012"),
-//    the zero-width space (a space) and a flag's regional indicators (its letters).
-// No mapping is longer than 3 chars, which is what ASCII_MAX in the header relies on.
+//    the zero-width space (a space), and a flag (a pair of regional indicators) as its letters in brackets, "[DE]",
+//    as screens without a flag font show it.
+// No code point shows as more than 3 chars, and a flag (8 bytes) as 4, which is what ASCII_MAX in the header relies on.
 
 // U+00A0..U+024F (Latin-1 Supplement, Latin Extended-A and -B): the one char each shows as. '_' = something else,
 // looked up further down: several chars, nothing, or no ASCII form ('?').
@@ -123,6 +124,8 @@ static const Range SPACES[] = {
   { 0x3000, 0x3000 },
 };
 
+static bool regional(int32_t cp) { return cp >= 0x1F1E6 && cp <= 0x1F1FF; }
+
 static char cell(const char* table, uint32_t i) { return table[i] == '_' ? 0 : table[i]; }
 
 // Superscript digits and signs show as '^' and the char (10³ -> 10^3). toAscii() writes the '^' only at the start of a
@@ -153,8 +156,6 @@ const char* translit(int32_t cp, char buf[4]) {
   else if (c >= 0x1E00 && c <= 0x1EFF) one = cell(LATIN_ADDITIONAL, c - 0x1E00);
   else if (c >= 0x2080 && c <= 0x2089) one = (char)('0' + c - 0x2080);   // subscript digits: CO2
   else if (c >= 0xFF01 && c <= 0xFF5E) one = (char)(c - 0xFEE0);         // fullwidth ASCII
-  // regional indicators: a flag shows as its two letters, as it does where there is no flag font
-  else if (c >= 0x1F1E6 && c <= 0x1F1FF) one = (char)('A' + c - 0x1F1E6);
   if (one) {
     buf[0] = one;
     buf[1] = 0;
@@ -225,9 +226,23 @@ void toAscii(char* dest, const char* src, int max_len, int src_max) {
     int used = utf8Next(p, left, &cp);
     p += used;
     left -= used;
-    char buf[4];
+    char buf[5];
     const char* s = translit(cp, buf);
     if (!s) s = "?";
+    if (regional(cp)) {   // a flag is a pair of them; one alone stays '?'
+      int32_t next = -1;
+      int next_used = left > 0 && *p ? utf8Next(p, left, &next) : 0;
+      if (regional(next)) {
+        buf[0] = '[';
+        buf[1] = (char)('A' + cp - 0x1F1E6);
+        buf[2] = (char)('A' + next - 0x1F1E6);
+        buf[3] = ']';
+        buf[4] = 0;
+        s = buf;
+        p += next_used;
+        left -= next_used;
+      }
+    }
     bool sup = cp > 0 && superscript((uint32_t)cp);
     if (sup && sup_run) s++;   // one '^' per run
     int len = strlen(s);

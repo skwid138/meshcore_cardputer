@@ -10,8 +10,9 @@
 
 #define COLS 30   // chars per row: 240 px / 8 px
 
-// toAscii() never makes more than this many chars from n bytes: no code point shows as more than 3 chars, and every
-// code point past ASCII takes at least 2 bytes (ASCII and each ill-formed byte give at most 1 char).
+// toAscii() never makes more than this many chars from n bytes: no code point shows as more than 3 chars and every
+// code point past ASCII takes at least 2 bytes, a flag (two 4-byte code points) shows as 4, and ASCII and each
+// ill-formed byte give at most 1 char.
 #define ASCII_MAX(n) ((n) * 3 / 2)
 
 // Shows src (UTF-8) as printable ASCII in dest, which needs max_len + 1 bytes: at most max_len chars, always

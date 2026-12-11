@@ -447,7 +447,7 @@ static void testRangeEdges() {
     { 0x206F, "" }, { 0x2070, "^0" }, { 0x2071, "?" }, { 0x2073, "?" }, { 0x2074, "^4" }, { 0x2079, "^9" },
     { 0x207A, "^+" }, { 0x207B, "^-" }, { 0x207C, "?" }, { 0x207F, "?" }, { 0x2080, "0" }, { 0x2089, "9" }, { 0x208A, "?" },
     { 0xFF00, "?" }, { 0xFF01, "!" }, { 0xFF5E, "~" }, { 0xFF5F, "?" },
-    { 0x1F1E5, "?" }, { 0x1F1E6, "A" }, { 0x1F1FF, "Z" }, { 0x1F200, "?" },
+    { 0x1F1E5, "?" }, { 0x1F1E6, "?" }, { 0x1F1FF, "?" }, { 0x1F200, "?" },   // a regional indicator alone
     // shown as nothing
     { 0x00AC, "?" }, { 0x00AD, "" }, { 0x00AE, "(R)" }, { 0x02FF, "?" }, { 0x0300, "" }, { 0x036F, "" },
     { 0x0333, "" }, { 0x0334, "?" }, { 0x0338, "?" }, { 0x0339, "" }, { 0x1ABD, "" }, { 0x1ABE, "?" },
@@ -496,7 +496,14 @@ static void testInvisibleAndControls() {
     { "❤️", "?" },                        // emoji + variation selector
     { "1️⃣", "1" },                       // keycap 1
     { "\U0001F468‍\U0001F469‍\U0001F467", "???" },   // a ZWJ sequence: one '?' per emoji
-    { "\U0001F1E9\U0001F1EA \U0001F1FA\U0001F1F8", "DE US" },   // flags: their two letters
+    // a flag (a pair of regional indicators): its two letters in brackets, so it doesn't run into the text; an
+    // indicator without a partner is '?'
+    { "\U0001F1E9\U0001F1EA \U0001F1FA\U0001F1F8", "[DE] [US]" },
+    { "I love \U0001F1FA\U0001F1F8, Hi\U0001F1FA\U0001F1F8!", "I love [US], Hi[US]!" },
+    { "\U0001F1EC\U0001F1E7\U0001F1EB\U0001F1F7\U0001F1E9\U0001F1EA", "[GB][FR][DE]" },
+    { "\U0001F1FA\U0001F1F8\U0001F1E9", "[US]?" },
+    { "\U0001F1FA x \U0001F1FA\uFE0F\U0001F1F8", "? x ??" },
+    { "\U0001F1E6\U0001F1FF \U0001F1E5\U0001F1E6 \U0001F1FF\U0001F200", "[AZ] ?? ??" },   // the range's ends
     { "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F", "?" },   // a tag-sequence flag
     { "﻿hi", "hi" },                           // byte order mark
     { "‎abc‏؜", "abc" },             // direction marks: they reorder nothing on this display
@@ -514,6 +521,7 @@ static void testInvisibleAndControls() {
 
 // What toAscii(src, max_len) must give: the whole mappings, in order, up to the first that doesn't fit.
 // A superscript continuing a run of them loses its '^'.
+static bool isRegional(int32_t cp) { return cp >= 0x1F1E6 && cp <= 0x1F1FF; }
 static bool isSuperscript(int32_t cp) {
   return cp == 0xB2 || cp == 0xB3 || cp == 0xB9 || cp == 0x2070 || (cp >= 0x2074 && cp <= 0x207B);
 }
@@ -527,6 +535,14 @@ static std::string model(const std::string& src, int max_len) {
     char buf[4];
     const char* t = translit(cp, buf);
     std::string s = t ? t : "?";
+    if (isRegional(cp)) {   // a pair is a flag
+      int32_t next = -1;
+      int used = *p ? utf8Next(p, 4, &next) : 0;
+      if (isRegional(next)) {
+        s = std::string("[") + (char)('A' + cp - 0x1F1E6) + (char)('A' + next - 0x1F1E6) + "]";
+        p += used;
+      }
+    }
     if (isSuperscript(cp) && run) s = s.substr(1);
     if ((int)(out.size() + s.size()) > max_len) break;
     out += s;
@@ -561,6 +577,8 @@ static void testBounds() {
   CHECK(conv("x²", 3) == "x^2");
   CHECK(conv("x¹²", 3) == "x^1");   // a run's next digit is one more char
   CHECK(conv("x¹²", 4) == "x^12");
+  CHECK(conv("\U0001F1FA\U0001F1F8", 3) == "");   // a flag whole or not at all
+  CHECK(conv("\U0001F1FA\U0001F1F8", 4) == "[US]");
   CHECK(conv("ß", 1) == "");
   CHECK(conv("°a", 1) == "");      // stops at the first that doesn't fit, even if a later one would
   CHECK(conv("a​", 1) == "a");
