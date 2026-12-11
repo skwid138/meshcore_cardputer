@@ -402,6 +402,9 @@ static void testSymbols() {
     { "ǱǲǳǢǣǼǽ", "DZDzdzAEaeAEae" },
     { "ƕƢƣȸȹỺỻ", "hvOIoidbqpLLll" },
     { "ﬀﬁﬂﬃﬄﬅﬆ", "fffiflffifflstst" },
+    // fullwidth signs as their usual forms; one-to-one canonical equivalents as what they decompose to
+    { "\uFFE0\uFFE1\uFFE4\uFFE5 \uFFE2\uFFE3\uFFE6", "cGBP|Y ???" },
+    { "300 \u212A, 1 \u212B, \u0374\u037E\u0387\u1FEF\u1FFD", "300 K, 1 A, ';.`'" },
     // left as '?': no short ASCII form that can't misread
     { "¤ § ¶ ¬ ¨ ¯ ¸", "? ? ? ? ? ? ?" },
     { "⅓ ∞", "? ?" },
@@ -466,7 +469,8 @@ static void testRangeEdges() {
     { 0x1DFF, "" }, { 0x1E00, "A" }, { 0x1EFF, "y" }, { 0x1F00, "?" },
     { 0x206F, "" }, { 0x2070, "^0" }, { 0x2071, "?" }, { 0x2073, "?" }, { 0x2074, "^4" }, { 0x2079, "^9" },
     { 0x207A, "^+" }, { 0x207B, "^-" }, { 0x207C, "?" }, { 0x207F, "?" }, { 0x2080, "0" }, { 0x2089, "9" }, { 0x208A, "?" },
-    { 0xFF00, "?" }, { 0xFF01, "!" }, { 0xFF5E, "~" }, { 0xFF5F, "?" },
+    { 0xFF00, "?" }, { 0xFF01, "!" }, { 0xFF5E, "~" }, { 0xFF5F, "?" }, { 0xFFDF, "?" }, { 0xFFE0, "c" },
+    { 0xFFE6, "?" },
     { 0x1F1E5, "?" }, { 0x1F1E6, "?" }, { 0x1F1FF, "?" }, { 0x1F200, "?" },   // a regional indicator alone
     // shown as nothing
     { 0x00AC, "?" }, { 0x00AD, "" }, { 0x00AE, "(R)" }, { 0x02FF, "?" }, { 0x0300, "" }, { 0x036F, "" },
@@ -532,7 +536,7 @@ static void testInvisibleAndControls() {
     { "abc‮def", "abc?def" },
     { "‪a‬", "?a?" },
     { "⁧abc⁩", "?abc?" },
-    // controls show as spaces, C1 like C0 (as before)
+    // controls show as spaces as before, and C1 controls now like C0 ones (v0.5.0 showed '?' for those)
     { "\xC2\x85" "a\tb\nc", " a b c" },
   );
 }

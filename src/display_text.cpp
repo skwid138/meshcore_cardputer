@@ -12,7 +12,8 @@
 //  - × -> x, not *: "1920x1080", "2x";
 //  - soft hyphen -> nothing, not "-": it only shows at a line break, and lines here never break there;
 //  - ¼ ½ ¾ -> .25 .5 .75: CLDR's " 1/2" is 4 chars, and "1/2" alone would make "1½" read as "11/2";
-//  - added where CLDR has nothing: ¢ ¥ £ € ° µ ª º · ´ ¦, bullets, arrows, ≤ ≥ ≠ ≈ ∼ ∗, ‽, ℠ ™, subscript digits,
+//  - added where CLDR has nothing: ¢ ¥ £ € ° µ ª º · ´ ¦ and their fullwidth forms, bullets, arrows, ≤ ≥ ≠ ≈ ∼ ∗, ‽,
+//    ℠ ™, subscript digits,
 //    superscript digits and signs (^2, one '^' per run: "10^12", not "1012"),
 //    the zero-width space (a space), and a flag (a pair of regional indicators) as its letters in brackets, "[DE]",
 //    as screens without a flag font show it.
@@ -82,6 +83,10 @@ static const Spelling SPELLINGS[] = {
   { 0x01C8, "Lj" }, { 0x01C9, "lj" }, { 0x01CA, "NJ" }, { 0x01CB, "Nj" }, { 0x01CC, "nj" }, { 0x01E2, "AE" },
   { 0x01E3, "ae" }, { 0x01F1, "DZ" }, { 0x01F2, "Dz" }, { 0x01F3, "dz" }, { 0x01FC, "AE" }, { 0x01FD, "ae" },
   { 0x0238, "db" }, { 0x0239, "qp" }, { 0x1E9E, "SS" }, { 0x1EFA, "LL" }, { 0x1EFB, "ll" },
+  // one-to-one canonical equivalents (Greek punctuation and accents, the Kelvin and Angstrom signs): as what they
+  // decompose to, so composed and decomposed text show alike
+  { 0x0374, "'" }, { 0x037E, ";" }, { 0x0387, "." }, { 0x1FEF, "`" }, { 0x1FFD, "'" }, { 0x212A, "K" },
+  { 0x212B, "A" },
   // modifier letters used as quotes and accents
   { 0x02B9, "'" }, { 0x02BA, "\"" }, { 0x02BB, "'" }, { 0x02BC, "'" }, { 0x02BD, "'" }, { 0x02C6, "^" },
   { 0x02C8, "'" }, { 0x02CB, "`" }, { 0x02D0, ":" }, { 0x02DC, "~" },
@@ -99,6 +104,8 @@ static const Spelling SPELLINGS[] = {
   // ligatures (text copied from PDFs)
   { 0xFB00, "ff" }, { 0xFB01, "fi" }, { 0xFB02, "fl" }, { 0xFB03, "ffi" }, { 0xFB04, "ffl" }, { 0xFB05, "st" },
   { 0xFB06, "st" },
+  // fullwidth signs, as their usual forms are
+  { 0xFFE0, "c" }, { 0xFFE1, "GBP" }, { 0xFFE4, "|" }, { 0xFFE5, "Y" },
 };
 
 struct Range { uint32_t lo, hi; };
