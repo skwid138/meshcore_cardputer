@@ -1190,6 +1190,26 @@ static const uint8_t FIXTURE_DM[27] = { 0x64, 0xD2, 0x49, 0x6B, 0x00, 0xD2, 0x49
 static const uint8_t FIXTURE_CHAN[27] = { 0x64, 0xD2, 0x49, 0x6B, 0x01, 0xD2, 0x49, 0x6B, 0, 0, 0, 0, 0, 0, 0, 0,
                                           CONV_CHANNEL, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 2, ST_SENT, 0, 0 };
 
+// An app resend of a channel message is a packet in the queue like any other: a message sent while it waits can't
+// take its hash
+static void testAppResendQueued() {
+  World* w = new World();
+  uint8_t ha[ECHO_HASH_LEN], hb[ECHO_HASH_LEN];
+  memset(ha, 0x61, sizeof(ha));
+  memset(hb, 0x62, sizeof(hb));
+  w->chan(APP_TXT_PLAIN, 0, 1800000000, "again");
+  echoTx(w->st, ha);
+  w->chan(APP_TXT_PLAIN, 0, 1800000000, "again");   // the app sends it again
+  w->chan(APP_TXT_PLAIN, 0, 1800000001, "next");    // and another message before that goes out
+  CHECK(msg_count == 2 && w->engine.ntx == 3 && w->st.echo == ECHO_OFF);
+  echoTx(w->st, ha);   // the resend
+  echoTx(w->st, hb);   // the next one
+  echoRx(w->st, ha);
+  echoRx(w->st, hb);
+  CHECK(msgs[0].attempt == 0 && msgs[1].attempt == 0);
+  delete w;
+}
+
 static void testPersisted() {
   World* w = new World();
   int saves = saves_requested;
@@ -1296,6 +1316,7 @@ int main() {
   testAppEvicted();
   testPrefixTwins();
   testAppEchoes();
+  testAppResendQueued();
   testPersisted();
   testOldFirmwareReadsIt();
   testNoExtraTransmissions();
