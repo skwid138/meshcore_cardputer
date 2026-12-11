@@ -369,6 +369,91 @@ static void testSymbols() {
   );
 }
 
+// Every row of the letter tables. The two symbol rows are this file's own choices; the letter rows are what CLDR's
+// Latin-ASCII transform (release-47) gives, with x for the multiplication sign ('?' = no ASCII form).
+static void testTableRows() {
+  EXPECT_ALL(
+    { "\u00A0¡¢£¤¥¦§¨©ª«¬\u00AD®¯", " !cGBP?Y|??" "(C)a<<?(R)?" },   // split: "??(" would be a trigraph
+    { "°±²³´µ¶·¸¹º»¼½¾¿", "deg+/-^2^3'u?.?^1o>>.25.5.75?" },
+    { "ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏ", "AAAAAAAECEEEEIIII" },
+    { "ÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞß", "DNOOOOOxOUUUUYTHss" },
+    { "àáâãäåæçèéêëìíîï", "aaaaaaaeceeeeiiii" },
+    { "ðñòóôõö÷øùúûüýþÿ", "dnooooo/ouuuuythy" },
+    { "ĀāĂăĄąĆćĈĉĊċČčĎď", "AaAaAaCcCcCcCcDd" },
+    { "ĐđĒēĔĕĖėĘęĚěĜĝĞğ", "DdEeEeEeEeEeGgGg" },
+    { "ĠġĢģĤĥĦħĨĩĪīĬĭĮį", "GgGgHhHhIiIiIiIi" },
+    { "İıĲĳĴĵĶķĸĹĺĻļĽľĿ", "IiIJijJjKkqLlLlLlL" },
+    { "ŀŁłŃńŅņŇňŉŊŋŌōŎŏ", "lLlNnNnNn'nNnOoOo" },
+    { "ŐőŒœŔŕŖŗŘřŚśŜŝŞş", "OoOEoeRrRrRrSsSsSs" },
+    { "ŠšŢţŤťŦŧŨũŪūŬŭŮů", "SsTtTtTtUuUuUuUu" },
+    { "ŰűŲųŴŵŶŷŸŹźŻżŽžſ", "UuUuWwYyYZzZzZzs" },
+    { "ƀƁƂƃƄƅƆƇƈƉƊƋƌƍƎƏ", "bBBb???CcDDDd???" },
+    { "ƐƑƒƓƔƕƖƗƘƙƚƛƜƝƞƟ", "EFfG?hvIIKkl??Nn?" },
+    { "ƠơƢƣƤƥƦƧƨƩƪƫƬƭƮƯ", "OoOIoiPp?????tTtTU" },
+    { "ưƱƲƳƴƵƶƷƸƹƺƻƼƽƾƿ", "u?VYyZz?????????" },
+    { "ǀǁǂǃǄǅǆǇǈǉǊǋǌǍǎǏ", "????DZDzdzLJLjljNJNjnjAaI" },
+    { "ǐǑǒǓǔǕǖǗǘǙǚǛǜǝǞǟ", "iOoUuUuUuUuUu?Aa" },
+    { "ǠǡǢǣǤǥǦǧǨǩǪǫǬǭǮǯ", "AaAEaeGgGgKkOoOo??" },
+    { "ǰǱǲǳǴǵǶǷǸǹǺǻǼǽǾǿ", "jDZDzdzGg??NnAaAEaeOo" },
+    { "ȀȁȂȃȄȅȆȇȈȉȊȋȌȍȎȏ", "AaAaEeEeIiIiOoOo" },
+    { "ȐȑȒȓȔȕȖȗȘșȚțȜȝȞȟ", "RrRrUuUuSsTt??Hh" },
+    { "ȠȡȢȣȤȥȦȧȨȩȪȫȬȭȮȯ", "?d??ZzAaEeOoOoOo" },
+    { "ȰȱȲȳȴȵȶȷȸȹȺȻȼȽȾȿ", "OoYylntjdbqpACcLTs" },
+    { "ɀɁɂɃɄɅɆɇɈɉɊɋɌɍɎɏ", "z??BU?EeJj??RrYy" },
+    { "ḀḁḂḃḄḅḆḇḈḉḊḋḌḍḎḏ", "AaBbBbBbCcDdDdDd" },
+    { "ḐḑḒḓḔḕḖḗḘḙḚḛḜḝḞḟ", "DdDdEeEeEeEeEeFf" },
+    { "ḠḡḢḣḤḥḦḧḨḩḪḫḬḭḮḯ", "GgHhHhHhHhHhIiIi" },
+    { "ḰḱḲḳḴḵḶḷḸḹḺḻḼḽḾḿ", "KkKkKkLlLlLlLlMm" },
+    { "ṀṁṂṃṄṅṆṇṈṉṊṋṌṍṎṏ", "MmMmNnNnNnNnOoOo" },
+    { "ṐṑṒṓṔṕṖṗṘṙṚṛṜṝṞṟ", "OoOoPpPpRrRrRrRr" },
+    { "ṠṡṢṣṤṥṦṧṨṩṪṫṬṭṮṯ", "SsSsSsSsSsTtTtTt" },
+    { "ṰṱṲṳṴṵṶṷṸṹṺṻṼṽṾṿ", "TtUuUuUuUuUuVvVv" },
+    { "ẀẁẂẃẄẅẆẇẈẉẊẋẌẍẎẏ", "WwWwWwWwWwXxXxYy" },
+    { "ẐẑẒẓẔẕẖẗẘẙẚẛẜẝẞẟ", "ZzZzZzhtwyasssSS?" },
+    { "ẠạẢảẤấẦầẨẩẪẫẬậẮắ", "AaAaAaAaAaAaAaAa" },
+    { "ẰằẲẳẴẵẶặẸẹẺẻẼẽẾế", "AaAaAaAaEeEeEeEe" },
+    { "ỀềỂểỄễỆệỈỉỊịỌọỎỏ", "EeEeEeEeIiIiOoOo" },
+    { "ỐốỒồỔổỖỗỘộỚớỜờỞở", "OoOoOoOoOoOoOoOo" },
+    { "ỠỡỢợỤụỦủỨứỪừỬửỮữ", "OoOoUuUuUuUuUuUu" },
+    { "ỰựỲỳỴỵỶỷỸỹỺỻỼỽỾỿ", "UuYyYyYyYyLLllVvYy" },
+  );
+}
+
+// The ends of every range: each code point just inside, and the one just outside.
+static void testRangeEdges() {
+  struct Edge { uint32_t cp; const char* out; };
+  static const Edge EDGES[] = {
+    { 0x007F, "\x7F" }, { 0x0080, " " }, { 0x009F, " " }, { 0x00A0, " " }, { 0x024F, "y" }, { 0x0250, "?" },
+    { 0x1DFF, "" }, { 0x1E00, "A" }, { 0x1EFF, "y" }, { 0x1F00, "?" },
+    { 0x206F, "" }, { 0x2070, "^0" }, { 0x2071, "?" }, { 0x2073, "?" }, { 0x2074, "^4" }, { 0x2079, "^9" },
+    { 0x207A, "?" }, { 0x207F, "?" }, { 0x2080, "0" }, { 0x2089, "9" }, { 0x208A, "?" },
+    { 0xFF00, "?" }, { 0xFF01, "!" }, { 0xFF5E, "~" }, { 0xFF5F, "?" },
+    { 0x1F1E5, "?" }, { 0x1F1E6, "A" }, { 0x1F1FF, "Z" }, { 0x1F200, "?" },
+    // shown as nothing
+    { 0x00AC, "?" }, { 0x00AD, "" }, { 0x00AE, "(R)" }, { 0x02FF, "?" }, { 0x0300, "" }, { 0x036F, "" },
+    { 0x0370, "?" }, { 0x061B, "?" }, { 0x061C, "" }, { 0x061D, "?" }, { 0x1AAF, "?" }, { 0x1AB0, "" },
+    { 0x1AFF, "" }, { 0x1B00, "?" }, { 0x1DBF, "?" }, { 0x1DC0, "" }, { 0x200C, "" }, { 0x200F, "" },
+    { 0x2010, "-" }, { 0x2060, "" }, { 0x2064, "" }, { 0x2065, "?" }, { 0x2069, "?" }, { 0x206A, "" },
+    { 0x20CF, "?" }, { 0x20D0, "" }, { 0x20FF, "" }, { 0x2100, "?" }, { 0xFDFF, "?" }, { 0xFE00, "" },
+    { 0xFE0F, "" }, { 0xFE10, "?" }, { 0xFE1F, "?" }, { 0xFE20, "" }, { 0xFE2F, "" }, { 0xFE30, "?" },
+    { 0xFEFE, "?" }, { 0xFEFF, "" }, { 0x1F3FA, "?" }, { 0x1F3FB, "" }, { 0x1F3FF, "" }, { 0x1F400, "?" },
+    { 0xDFFFF, "?" }, { 0xE0000, "" }, { 0xE007F, "" }, { 0xE0080, "?" }, { 0xE00FF, "?" }, { 0xE0100, "" },
+    { 0xE01EF, "" }, { 0xE01F0, "?" },
+    // shown as a space
+    { 0x167F, "?" }, { 0x1680, " " }, { 0x1681, "?" }, { 0x1FFF, "?" }, { 0x2000, " " }, { 0x200B, " " },
+    { 0x2027, "?" }, { 0x2028, " " }, { 0x2029, " " }, { 0x202A, "?" }, { 0x202E, "?" }, { 0x202F, " " },
+    { 0x2030, "?" }, { 0x205E, "?" }, { 0x205F, " " }, { 0x2FFF, "?" }, { 0x3000, " " }, { 0x3001, "?" },
+  };
+  for (const Edge& e : EDGES) {
+    std::string got = conv(enc(e.cp));
+    if (got != e.out) {
+      printf("  FAIL U+%04X -> \"%s\", want \"%s\"\n", e.cp, got.c_str(), e.out);
+      failures++;
+    }
+    checks++;
+  }
+}
+
 static void testInvisibleAndControls() {
   EXPECT_ALL(
     { "Silben­trennung", "Silbentrennung" },   // soft hyphen: only ever shown at a line break
@@ -546,6 +631,11 @@ static void testWrap() {
   // as before for long words: with no space in the last 15 columns the line is cut, inside an expansion too
   n = wrapChecked("aaaaaaaaaaaaaaaaaaaaaaaaaaaaa…", lines, WRAP_LINES_MAX);      // 29 a's + "..."
   CHECK(n == 2 && strcmp(lines[1].text, "..") == 0);
+  // where a line breaks (as before): at a space past column 15, else cut at COLS
+  n = wrapChecked(std::string(15, 'a') + " " + std::string(20, 'b'), lines, WRAP_LINES_MAX);
+  CHECK(n == 2 && strcmp(lines[0].text, (std::string(15, 'a') + " " + std::string(14, 'b')).c_str()) == 0);
+  n = wrapChecked(std::string(16, 'a') + " " + std::string(20, 'b'), lines, WRAP_LINES_MAX);
+  CHECK(n == 2 && lines[0].text == std::string(16, 'a') && lines[1].text == std::string(20, 'b'));
   // longer than a message can be: a prefix, nothing past the buffers
   m.assign(400, 'x');
   n = wrapChecked(m, lines, WRAP_LINES_MAX);
@@ -569,6 +659,8 @@ int main() {
   testAsciiUnchanged();
   testLanguages();
   testSymbols();
+  testTableRows();
+  testRangeEdges();
   testInvisibleAndControls();
   testBounds();
   testUnmappedAsBefore();
