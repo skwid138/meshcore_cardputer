@@ -15,13 +15,15 @@
 // ill-formed byte give at most 1 char.
 #define ASCII_MAX(n) ((n) * 3 / 2)
 
-// Shows src (UTF-8) as printable ASCII in dest, which needs max_len + 1 bytes: at most max_len chars, always
-// NUL-terminated ("" when max_len <= 0). Reads src up to its NUL, and never more than src_max bytes of it.
+// Shows src (UTF-8) as printable ASCII in dest, which needs max_len + 1 bytes (at least 1, even when max_len <= 0):
+// at most max_len chars, always NUL-terminated ("" when max_len <= 0). dest and src must not overlap. Reads src up
+// to its NUL, and never more than src_max bytes of it.
 //  - ASCII stays as it is, except control chars, which show as spaces.
 //  - Other code points show as their ASCII form (see display_text.cpp), each one whole or not at all: the output
 //    stops before the first one that doesn't fit, so "..." is never cut to "..".
-//  - A code point with no ASCII form, and each ill-formed piece of UTF-8 (a stray, cut-off or overlong sequence),
-//    shows as one '?'.
+//  - A code point with no ASCII form shows as one '?', and so does each ill-formed piece of UTF-8: a stray byte, a
+//    cut-off sequence, and each byte of an overlong, surrogate or out-of-range one (U+FFFD substitution of maximal
+//    subparts).
 void toAscii(char* dest, const char* src, int max_len, int src_max = INT_MAX);
 
 // Chat bubbles: the longest text wrapText() shows whole (MeshCore's MAX_TEXT_LEN), and the most lines that takes.

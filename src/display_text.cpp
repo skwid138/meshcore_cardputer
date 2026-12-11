@@ -12,6 +12,7 @@
 //  - × -> x, not *: "1920x1080", "2x";
 //  - soft hyphen -> nothing, not "-": it only shows at a line break, and lines here never break there;
 //  - ¼ ½ ¾ -> .25 .5 .75: CLDR's " 1/2" is 4 chars, and "1/2" alone would make "1½" read as "11/2";
+//  - º (ordinal) -> o even where it is typed for a degree sign ("25ºC" -> "25oC"): "deg" would make "1º" "1deg";
 //  - added where CLDR has nothing: ¢ ¥ £ € ° µ ª º · ´ ¦ and their fullwidth forms, bullets, arrows, ≤ ≥ ≠ ≈ ∼ ∗, ‽,
 //    ℠ ™, subscript digits,
 //    superscript digits and signs (^2, one '^' per run: "10^12", not "1012"),
