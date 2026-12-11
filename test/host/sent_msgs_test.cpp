@@ -720,6 +720,57 @@ static void testPassThrough() {
   delete w;
 }
 
+// Another wrapper on the link that answers some commands itself (as a gate refusing sends while the radio is off
+// would: ERR on the link, the command never reaches the engine). The tap works over any link; outside such a gate it
+// sees no command, inside it it sees the command and then the refusal: nothing is logged either way.
+class Gate : public Link {
+public:
+  Link& in;
+  bool refuse = true;
+  explicit Gate(Link& link) : in(link) { }
+  void enable() override { in.enable(); }
+  void disable() override { in.disable(); }
+  bool isEnabled() const override { return in.isEnabled(); }
+  bool isConnected() const override { return in.isConnected(); }
+  void loop() override { in.loop(); }
+  bool isWriteBusy() const override { return in.isWriteBusy(); }
+  size_t writeFrame(const uint8_t src[], size_t len) override { return in.writeFrame(src, len); }
+  size_t checkRecvFrame(uint8_t dest[]) override {
+    size_t len = in.checkRecvFrame(dest);
+    if (len == 0 || !refuse || (dest[0] != 2 && dest[0] != 3)) return len;
+    static const uint8_t bad_state[2] = { 1, 4 };   // RESP_CODE_ERR, ERR_CODE_BAD_STATE
+    in.writeFrame(bad_state, 2);
+    return 0;
+  }
+};
+
+static void testComposed() {
+  World* w = new World();
+  Gate gate(w->app);   // gate inside, tap outside
+  AppSendTap<Link> outer(gate, World::sent);
+  w->engine.serial = &outer;
+  outer.enable();
+  w->dm(APP_TXT_PLAIN, 0, 1800000000, 0, "refused");
+  w->chan(APP_TXT_PLAIN, 0, 1800000001, "refused too");
+  CHECK(w->engine.ntx == 0 && msg_count == 0 && w->app.out_n == 2 && w->app.last().buf[0] == 1);
+  gate.refuse = false;
+  w->dm(APP_TXT_PLAIN, 0, 1800000002, 0, "let through");
+  CHECK(w->engine.ntx == 1 && msg_count == 1 && msgs[0].out == OUT_APP);
+  AppSendTap<Link> inner(w->app, World::sent);   // tap inside, gate outside
+  Gate gate2(inner);
+  w->engine.serial = &gate2;
+  w->dm(APP_TXT_PLAIN, 0, 1800000003, 0, "refused");
+  w->chan(APP_TXT_PLAIN, 0, 1800000004, "refused too");
+  w->engine.loop();
+  uint8_t ok[1] = { 0 };
+  inner.writeFrame(ok, 1);   // a later OK is no reply to them
+  CHECK(w->engine.ntx == 1 && msg_count == 1);
+  gate2.refuse = false;
+  w->chan(APP_TXT_PLAIN, 0, 1800000005, "let through");
+  CHECK(w->engine.ntx == 2 && msg_count == 2);
+  delete w;
+}
+
 static void testOnlyItsReply() {
   World* w = new World();
   uint8_t set_channel[2] = { 32, 0 };
@@ -1196,6 +1247,7 @@ int main() {
   testReplyNotDelivered();
   testPassThrough();
   testOnlyItsReply();
+  testComposed();
   testMalformedFrames();
   testChannelText();
   testDmText();
