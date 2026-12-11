@@ -337,7 +337,11 @@ void ChatClient::onAppSend(const AppSend& s) {
   uint8_t conv[CONV_ID_LEN] = {};
   if (!s.dm) {
     ChannelDetails ch;
-    if (!the_mesh.getChannel(s.channel, ch)) return;   // the engine has just sent to it, so this is not expected
+    // a free slot (the app's channel list is out of date) is no conversation here: not logged, but its packet is queued
+    if (!the_mesh.getChannel(s.channel, ch) || !ch.name[0]) {
+      echoArm(sent, NULL);
+      return;
+    }
     convOfChannel(conv, ch.channel);
   }
   Msg* m = logAppSend(sent, s, conv, node().node_name, now());
