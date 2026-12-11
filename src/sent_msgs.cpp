@@ -41,29 +41,44 @@ void expectAck(SentState& st, const Msg& m) {
   memcpy(sa.conv, m.conv, CONV_ID_LEN);
 }
 
+static bool sameMessage(const SentAck& a, const SentAck& b) {
+  return a.sender_ts == b.sender_ts && a.text_hash == b.text_hash && memcmp(a.conv, b.conv, CONV_ID_LEN) == 0;
+}
+
 // An ACK may belong to any attempt, and over many flood hops it can arrive after a retry or after giving up. It marks
 // every record of its message: the same message logged twice (typed here and sent by the app in the same second)
-// went on air as the same packet, so the ACK is for both.
+// went on air as the same packet, so the ACK is for both. An ACK doesn't say who sent it, and its value doesn't
+// depend on the recipient: the same text sent to two contacts in the same second expects the same ACK from both.
+// Such an ACK marks neither, and both entries are dropped, so no later copy of it can mark the wrong one.
 bool ackRecv(SentState& st, uint32_t ack) {
+  if (ack == 0) return false;   // 0 marks a free entry
+  int first = -1;
+  bool ambiguous = false;
   for (int a = 0; a < MAX_SENT_ACKS; a++) {
-    SentAck& sa = st.acks[a];
-    if (sa.ack == 0 || sa.ack != ack) continue;
-    bool changed = false;
-    for (int i = 0; i < msgCount(); i++) {
-      Msg* m = msgAt(i);
-      if (m->status != ST_ACKED && isSent(*m, sa.conv, sa.sender_ts, sa.text_hash)) {
-        m->status = ST_ACKED;
-        changed = true;
-      }
-    }
-    if (changed) {
-      msgsChanged();
-      msg_seq++;   // redraw
-    }
-    sa.ack = 0;   // the same ACK can arrive more than once
+    if (st.acks[a].ack != ack) continue;
+    if (first < 0) first = a;
+    else if (!sameMessage(st.acks[first], st.acks[a])) ambiguous = true;
+  }
+  if (first < 0) return false;
+  if (ambiguous) {
+    for (int a = 0; a < MAX_SENT_ACKS; a++) if (st.acks[a].ack == ack) st.acks[a].ack = 0;
     return true;
   }
-  return false;
+  SentAck& sa = st.acks[first];
+  bool changed = false;
+  for (int i = 0; i < msgCount(); i++) {
+    Msg* m = msgAt(i);
+    if (m->status != ST_ACKED && isSent(*m, sa.conv, sa.sender_ts, sa.text_hash)) {
+      m->status = ST_ACKED;
+      changed = true;
+    }
+  }
+  if (changed) {
+    msgsChanged();
+    msg_seq++;   // redraw
+  }
+  sa.ack = 0;   // the same ACK can arrive more than once
+  return true;
 }
 
 static bool echoIs(const SentState& st, const Msg& m, uint32_t text_hash) {

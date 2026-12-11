@@ -161,6 +161,12 @@ static void testSameSecond() {
   CHECK(msgTextHash(msgs[4]) == msgTextHash(msgs[5]));
   CHECK(ackRecv(st, d->ack));
   CHECK(msgs[4].status == ST_ACKED && msgs[5].status == ST_ACKED);
+  // the same text to two contacts in one second: they send back the same ACK value, which doesn't say who sent it
+  Msg* e = keyboardDM(st, 0, 1800000070, "same to both");
+  keyboardDM(st, 1, 1800000070, "same to both");
+  CHECK(ackRecv(st, e->ack));
+  CHECK(msgs[6].status == ST_SENDING && msgs[7].status == ST_SENDING);   // neither: both are retried, as unanswered
+  CHECK(!ackRecv(st, e->ack));   // nor by a later copy
 }
 
 static void testOneEntryPerAck() {
@@ -892,11 +898,16 @@ static void testNewSendOrRetry() {
   CHECK(msgs[0].status == ST_SENT && msgs[1].status == ST_SENT && msgs[3].status == ST_SENT);
   CHECK(ackRecv(w->st, a0));
   CHECK(msgs[0].status == ST_ACKED && msgs[1].status == ST_SENT && msgs[3].status == ST_SENT);
-  CHECK(a3 == a1);   // the ACK doesn't depend on the recipient: the entry's conversation tells them apart
+  // The ACK doesn't depend on the recipient, and doesn't say who sent it: the same text to two contacts in one
+  // second expects one ACK value from both. Whichever of them sent it, it marks neither, and later copies nothing.
+  CHECK(a3 == a1);
   CHECK(ackRecv(w->st, a1));
-  CHECK(msgs[1].status == ST_ACKED && msgs[3].status == ST_SENT);
-  CHECK(ackRecv(w->st, a3));
-  CHECK(msgs[3].status == ST_ACKED);
+  CHECK(msgs[1].status == ST_SENT && msgs[3].status == ST_SENT);
+  CHECK(!ackRecv(w->st, a3));
+  CHECK(msgs[1].status == ST_SENT && msgs[3].status == ST_SENT);
+  w->dm(APP_TXT_PLAIN, 1, 1800000060, 1, "ok");   // a retry to one of them: its own ACK, for that contact only
+  CHECK(ackRecv(w->st, w->lastAck()));
+  CHECK(msgs[3].status == ST_ACKED && msgs[1].status == ST_SENT);
   CHECK(!ackRecv(w->st, 0x12345678));   // not ours
   CHECK(!ackRecv(w->st, 0));
   delete w;
