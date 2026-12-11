@@ -101,7 +101,7 @@ static Msg* keyboardChan(SentState& st, int chan, uint32_t ts, const char* text)
   m->out = 1;
   snprintf(m->text, sizeof(m->text), "Tester: %s", text);
   m->status = ST_SENT;
-  echoArm(st, *m);
+  echoArm(st, m);
   return m;
 }
 
@@ -260,12 +260,71 @@ static void testEchoSameMessage() {
   keyboardChan(st, 0, 1800000000, "hello");
   keyboardChan(st, 0, 1800000001, "hello");   // the next second: another packet
   CHECK(st.echo == ECHO_OFF);
+  echoIdle(st);   // both went out
   keyboardChan(st, 0, 1800000002, "hello");
   keyboardChan(st, 1, 1800000002, "hello");   // another channel: another packet
   CHECK(st.echo == ECHO_OFF);
+  echoIdle(st);
   keyboardChan(st, 0, 1800000003, "hello");
   keyboardChan(st, 0, 1800000003, "hello");   // the same packet
   CHECK(st.echo == ECHO_WAIT_TX);
+}
+
+// While channel packets of ours are still queued, a new message's transmission can't be told from theirs (the queue
+// goes by priority and drops packets when full): nothing is counted until the engine's queue has emptied
+static void testEchoQueued() {
+  resetLog();
+  SentState st = {};
+  uint8_t h[10][ECHO_HASH_LEN];
+  for (int i = 0; i < 10; i++) memset(h[i], 0x30 + i, ECHO_HASH_LEN);
+  keyboardChan(st, 0, 1800000000, "A");
+  keyboardChan(st, 0, 1800000000, "B");
+  echoTx(st, h[0]);                          // A goes out, B is still queued
+  keyboardChan(st, 0, 1800000001, "C");
+  echoTx(st, h[1]);                          // B goes out: not C
+  echoRx(st, h[1]);
+  echoTx(st, h[2]);
+  echoRx(st, h[2]);
+  CHECK(msgs[0].attempt == 0 && msgs[1].attempt == 0 && msgs[2].attempt == 0);   // nothing counted, nothing wrong
+  keyboardChan(st, 0, 1800000002, "D");      // the queue had emptied: on its own again
+  echoTx(st, h[3]);
+  echoRx(st, h[3]);
+  CHECK(msgs[3].attempt == 1);
+  // a burst, its first goes out, then the first again (an app retry) while the second waits
+  keyboardChan(st, 1, 1800000003, "E");
+  keyboardChan(st, 1, 1800000003, "F");
+  echoTx(st, h[4]);
+  keyboardChan(st, 1, 1800000003, "E");
+  echoTx(st, h[5]);
+  echoTx(st, h[4]);
+  echoRx(st, h[4]);
+  echoRx(st, h[5]);
+  CHECK(msgs[4].attempt == 0 && msgs[5].attempt == 0 && msgs[6].attempt == 0);
+  // a packet that never goes out (dropped from a full queue): once the engine has nothing left to send, the wait ends
+  keyboardChan(st, 1, 1800000004, "G");
+  echoIdle(st);
+  CHECK(st.echo == ECHO_OFF);
+  keyboardChan(st, 1, 1800000005, "H");
+  CHECK(st.echo == ECHO_WAIT_TX);
+  echoTx(st, h[6]);
+  echoRx(st, h[6]);
+  CHECK(msgs[7].attempt == 0 && msgs[8].attempt == 1);
+  // a channel packet of ours that isn't logged is another packet in the queue
+  keyboardChan(st, 1, 1800000006, "I");
+  echoArm(st, NULL);
+  CHECK(st.echo == ECHO_OFF);
+  echoTx(st, h[7]);
+  echoTx(st, h[8]);
+  echoRx(st, h[7]);
+  CHECK(msgs[9].attempt == 0);
+  // while counting, an unlogged packet or an empty queue changes nothing
+  keyboardChan(st, 1, 1800000007, "J");
+  echoTx(st, h[9]);
+  echoArm(st, NULL);
+  echoTx(st, h[0]);
+  echoIdle(st);
+  echoRx(st, h[9]);
+  CHECK(msgs[10].attempt == 1 && st.echo == ECHO_COUNT);
 }
 
 // A record read back from flash is not trusted to end its text: hashing it stays inside it
@@ -990,7 +1049,7 @@ static void testAppEchoes() {
   k->out = OUT_DEVICE;
   k->status = ST_SENT;
   snprintf(k->text, sizeof(k->text), "Tester: typed");
-  echoArm(w->st, *k);
+  echoArm(w->st, k);
   echoTx(w->st, h2);   // it went out
   w->chan(APP_TXT_PLAIN, 0, 1800000000, "from the phone");
   CHECK(w->st.echo == ECHO_WAIT_TX);
@@ -1007,6 +1066,7 @@ static void testAppEchoes() {
   int saves = saves_requested;
   w->chan(APP_TXT_PLAIN, 0, 1800000000, "from the phone");
   CHECK(msg_count == 2 && w->engine.ntx == 2 && w->st.echo == ECHO_COUNT);
+  echoTx(w->st, h1);   // it goes out again
   echoRx(w->st, h1);
   CHECK(msgs[1].attempt == 3 && saves_requested > saves);
   // two different messages queued before either is transmitted: which packet is which is unknown, so none counts
@@ -1128,6 +1188,7 @@ int main() {
   testEvictedRecord();
   testEchoes();
   testEchoSameMessage();
+  testEchoQueued();
   testUnterminatedRecord();
   // the phone app's sends
   testDmLogged();

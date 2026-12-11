@@ -20,7 +20,9 @@ struct SentState {
   int ack_next;
   // our latest channel message, to count repeaters re-sending it (like the apps' "heard N repeats"): its packet hash
   // is taken when it is transmitted (echoTx), then received packets with that hash are its repeats
-  uint8_t  echo;   // ECHO_*
+  uint8_t  echo;          // ECHO_*
+  uint8_t  echo_queued;   // channel packets of ours queued and not transmitted yet
+  bool     echo_mixed;    // ... and not all of them the latest message: a transmission can't be told apart
   uint8_t  echo_hash[ECHO_HASH_LEN], echo_conv[CONV_ID_LEN];
   uint32_t echo_ts, echo_text_hash;
 };
@@ -29,9 +31,10 @@ uint32_t msgTextHash(const Msg& m);
 Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash);   // newest outgoing record, or NULL
 void expectAck(SentState& st, const Msg& m);     // a DM attempt went out: m.ack is the ACK it expects
 bool ackRecv(SentState& st, uint32_t ack);       // true = one we expected: its message is ACKed (if still logged)
-void echoArm(SentState& st, const Msg& m);       // a channel message was just queued to send
-void echoTx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]);   // a channel packet we transmitted
-void echoRx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]);   // a channel packet we received
+void echoArm(SentState& st, const Msg* m);       // a channel message was just queued to send (NULL: one not logged)
+void echoTx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]);   // a channel packet of ours was transmitted
+void echoRx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]);   // a channel packet was received
+void echoIdle(SentState& st);                    // the engine has nothing queued to send
 
 // ---- the phone app's sends
 //

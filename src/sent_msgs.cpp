@@ -85,26 +85,42 @@ static bool echoIs(const SentState& st, const Msg& m, uint32_t text_hash) {
   return st.echo_ts == m.sender_ts && st.echo_text_hash == text_hash && memcmp(st.echo_conv, m.conv, CONV_ID_LEN) == 0;
 }
 
-// Its hash is taken when it is transmitted. If another message is queued before that, which transmission is which
-// can't be told: repeats are not counted until a message is sent on its own. The same message again (an app retry)
-// is the same packet, so it changes nothing.
-void echoArm(SentState& st, const Msg& m) {
-  uint32_t h = msgTextHash(m);
-  if (st.echo != ECHO_OFF && echoIs(st, m, h)) return;
-  if (st.echo == ECHO_WAIT_TX) {
-    st.echo = ECHO_OFF;
+// Its hash is taken when it is transmitted. While other channel packets of ours are queued too, which transmission is
+// which can't be told (the send queue goes by priority, and drops packets when full): repeats are then not counted
+// until the queue has emptied. The same message again (an app retry) is the same packet.
+void echoArm(SentState& st, const Msg* m) {
+  if (st.echo_queued < 255) st.echo_queued++;
+  if (!m) {   // a packet that isn't the latest message
+    st.echo_mixed = true;
+    if (st.echo == ECHO_WAIT_TX) st.echo = ECHO_OFF;
     return;
   }
-  st.echo = ECHO_WAIT_TX;
-  st.echo_ts = m.sender_ts;
-  st.echo_text_hash = h;
-  memcpy(st.echo_conv, m.conv, CONV_ID_LEN);
+  uint32_t h = msgTextHash(*m);
+  if (!echoIs(st, *m, h)) {
+    if (st.echo_queued > 1) st.echo_mixed = true;
+    st.echo_ts = m->sender_ts;
+    st.echo_text_hash = h;
+    memcpy(st.echo_conv, m->conv, CONV_ID_LEN);
+  } else if (st.echo == ECHO_COUNT) {
+    return;   // its hash is known already
+  }
+  st.echo = st.echo_mixed ? ECHO_OFF : ECHO_WAIT_TX;
 }
 
 void echoTx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]) {
-  if (st.echo != ECHO_WAIT_TX) return;
-  memcpy(st.echo_hash, hash, ECHO_HASH_LEN);
-  st.echo = ECHO_COUNT;
+  if (st.echo == ECHO_WAIT_TX && !st.echo_mixed) {
+    memcpy(st.echo_hash, hash, ECHO_HASH_LEN);
+    st.echo = ECHO_COUNT;
+  }
+  if (st.echo_queued > 0) st.echo_queued--;
+  if (st.echo_queued == 0) st.echo_mixed = false;
+}
+
+// Every packet of ours has gone out or was dropped: one still waited for will never come
+void echoIdle(SentState& st) {
+  st.echo_queued = 0;
+  st.echo_mixed = false;
+  if (st.echo == ECHO_WAIT_TX) st.echo = ECHO_OFF;
 }
 
 void echoRx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]) {
@@ -208,6 +224,6 @@ Msg* logAppSend(SentState& st, const AppSend& s, const uint8_t chan_conv[], cons
     memcpy(m->text, text, strlen(text) + 1);
   }
   if (s.dm) expectAck(st, *m);
-  else echoArm(st, *m);
+  else echoArm(st, m);
   return m;
 }

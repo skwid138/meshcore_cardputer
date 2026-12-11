@@ -155,7 +155,8 @@ void ChatClient::packetIn(const uint8_t* raw, int len, float snr) {
 void ChatClient::packetOut(const uint8_t* raw, int len) {
   mesh::Packet pkt;
   if (!pkt.readFrom(raw, len)) return;
-  if (pkt.getPayloadType() == PAYLOAD_TYPE_GRP_TXT && sent.echo == ECHO_WAIT_TX) {   // the one we wait for
+  // a channel packet of ours (one we forward as a repeater already has a path); its hash identifies its repeats
+  if (pkt.getPayloadType() == PAYLOAD_TYPE_GRP_TXT && pkt.isRouteFlood() && pkt.getPathHashCount() == 0) {
     uint8_t hash[MAX_HASH_SIZE];
     pkt.calculatePacketHash(hash);
     echoTx(sent, hash);
@@ -176,6 +177,7 @@ void ChatClient::logStatus() {
 
 void ChatClient::loop() {
   checkDMRetries();
+  if (!the_mesh.hasPendingWork()) echoIdle(sent);   // nothing left to transmit (or dropped)
   testTick();
   if (air_min_count == 0 || millis() - air_min_at >= 60000) {   // TX airtime once a minute, for the last hour
     air_min_at = millis();
@@ -301,7 +303,7 @@ bool ChatClient::sendChannel(int channel_idx, const char* text) {
   snprintf(m->text, sizeof(m->text), "%s: %s", node().node_name, text);
   bool ok = the_mesh.sendGroupMessage(m->sender_ts, ch.channel, node().node_name, text, strlen(text));
   m->status = ok ? ST_SENT : ST_FAILED;
-  if (ok) echoArm(sent, *m);   // its hash is taken when it's actually transmitted (packetOut)
+  if (ok) echoArm(sent, m);   // its hash is taken when it's actually transmitted (packetOut)
   return ok;
 }
 
