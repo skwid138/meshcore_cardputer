@@ -116,7 +116,7 @@ static void testEveryScalar() {
     std::string out = conv(in);
     // decoding: every scalar value comes back whole
     int32_t got = -2;
-    int used = utf8Next((const uint8_t*)in.c_str(), &got);
+    int used = utf8Next((const uint8_t*)in.c_str(), 4, &got);
     bool ok = used == (int)in.size() && got == (int32_t)cp;
     // output: printable, at most 3 chars, within the ASCII_MAX bound, and what translit() says
     ok = ok && (printable(out) || (cp == 0x7F && out == "\x7F"));
@@ -187,7 +187,7 @@ static bool sameDecoding(const std::string& s) {
     int ru, du;
     int32_t rc, dc;
     refNext(s, i, &ru, &rc);
-    du = utf8Next(p + i, &dc);
+    du = utf8Next(p + i, 4, &dc);
     if (ru != du || rc != dc) return false;
     i += du;
   }
@@ -504,7 +504,7 @@ static std::string model(const std::string& src, int max_len) {
   const uint8_t* p = (const uint8_t*)src.c_str();
   while (*p) {
     int32_t cp;
-    p += utf8Next(p, &cp);
+    p += utf8Next(p, 4, &cp);
     char buf[4];
     const char* t = translit(cp, buf);
     std::string s = t ? t : "?";
@@ -612,6 +612,39 @@ static std::string noSpaces(std::string s) {
   return s;
 }
 
+// Text that isn't terminated where it should be (a damaged message record): only src_max bytes are read.
+static void testSourceLimit() {
+  // toAscii() with a byte limit reads src as if it ended there: blocks of exactly the limit, no terminator
+  static const char* TEXT[] = { "abcdefgh", "é…😀x", "\xF0\x9F\x98\x80\xF0\x9F", "\xE2\x80\xA6\xE2\x80\xA6\xE2",
+                                "£°½\xC3", "\x80\xC0\xE0\xA0\x80" };
+  for (const char* t : TEXT) {
+    for (int lim = 1; lim <= (int)strlen(t); lim++) {
+      char* h = (char*)malloc(lim);
+      memcpy(h, t, lim);
+      char d[32];
+      toAscii(d, h, 31, lim);
+      CHECK(d == conv(std::string(t, lim), 31));
+      free(h);
+    }
+  }
+  char* one = (char*)malloc(1);
+  one[0] = 'x';
+  char d[4];
+  toAscii(d, one, 3, 0);   // nothing to read
+  CHECK(d[0] == 0);
+  free(one);
+  // a full message field with no terminator: wrapText() reads WRAP_SRC_MAX bytes and stops
+  char* h = (char*)malloc(WRAP_SRC_MAX);
+  memset(h, 'x', WRAP_SRC_MAX);
+  Line l[WRAP_LINES_MAX + 1];
+  int n = wrapText(h, l, WRAP_LINES_MAX, 0);
+  CHECK(joined(l, n) == std::string(WRAP_SRC_MAX, 'x'));
+  memcpy(h + WRAP_SRC_MAX - 3, "\xF0\x9F\x98", 3);   // ending in a cut-off emoji: one '?', nothing past it read
+  n = wrapText(h, l, WRAP_LINES_MAX, 0);
+  CHECK(joined(l, n) == std::string(WRAP_SRC_MAX - 3, 'x') + "?");
+  free(h);
+}
+
 static void testWrap() {
   static_assert(WRAP_LINES_MAX == 14, "240 chars take at most 14 lines");
   Line lines[WRAP_LINES_MAX + 1];
@@ -624,22 +657,17 @@ static void testWrap() {
   while (m.size() + 3 <= WRAP_SRC_MAX) m += "…";
   n = wrapChecked(m, lines, WRAP_LINES_MAX);
   CHECK(joined(lines, n) == conv(m));
-  // the most lines the buffer's 240 chars can take: 16 chars and a space each, and one line fewer would lose text
+  // the most lines a 160-byte message can take: a line broken at a space uses at least 16 chars and the space, at
+  // best 5 three-char mappings, a char and the space (12 bytes); the last line before the end needs more than COLS
+  // left. So 12 lines like that and a 10-byte end: 13 lines (14 would need 166 bytes). One line less loses text.
   m.clear();
-  while (m.size() + 17 <= (size_t)ASCII_MAX(WRAP_SRC_MAX)) m += "abcdefghijklmnop ";
-  m += "xy";
-  CHECK(m.size() == (size_t)ASCII_MAX(WRAP_SRC_MAX));
+  for (int i = 0; i < 12; i++) m += "£££££a ";
+  m += "£££££";
+  CHECK(m.size() <= WRAP_SRC_MAX);
   n = wrapChecked(m, lines, WRAP_LINES_MAX);
-  CHECK(n == WRAP_LINES_MAX && noSpaces(joined(lines, n)) == noSpaces(m));
-  n = wrapChecked(m, lines, WRAP_LINES_MAX - 1);
-  CHECK(noSpaces(joined(lines, n)) != noSpaces(m));
-  // a full-length message built for many lines: 16-char words of 3-char mappings
-  m.clear();
-  while (m.size() + 12 <= WRAP_SRC_MAX) m += "£££££a ";
-  while (m.size() < WRAP_SRC_MAX) m += "b";
-  n = wrapChecked(m, lines, WRAP_LINES_MAX);
-  CHECK(n <= WRAP_LINES_MAX && noSpaces(joined(lines, n)) == noSpaces(conv(m)));
-  printf("  a %d-byte message made for many lines: %d lines\n", (int)m.size(), n);
+  CHECK(n == 13 && noSpaces(joined(lines, n)) == noSpaces(conv(m)));
+  n = wrapChecked(m, lines, 12);
+  CHECK(noSpaces(joined(lines, n)) != noSpaces(conv(m)));
   // a header line: one line, marks gone
   n = wrapChecked("12:00 Zoë [ok]", lines, 1);
   CHECK(n == 1 && strcmp(lines[0].text, "12:00 Zoe [ok]") == 0);
@@ -654,10 +682,10 @@ static void testWrap() {
   CHECK(n == 2 && strcmp(lines[0].text, (std::string(15, 'a') + " " + std::string(14, 'b')).c_str()) == 0);
   n = wrapChecked(std::string(16, 'a') + " " + std::string(20, 'b'), lines, WRAP_LINES_MAX);
   CHECK(n == 2 && lines[0].text == std::string(16, 'a') && lines[1].text == std::string(20, 'b'));
-  // longer than a message can be: a prefix, nothing past the buffers
+  // longer than a message can be: its first WRAP_SRC_MAX bytes, nothing past the buffers
   m.assign(400, 'x');
   n = wrapChecked(m, lines, WRAP_LINES_MAX);
-  CHECK(joined(lines, n) == std::string(ASCII_MAX(WRAP_SRC_MAX), 'x'));
+  CHECK(joined(lines, n) == std::string(WRAP_SRC_MAX, 'x'));
   CHECK(wrapChecked(m, lines, 3) == 3);
   // random messages up to the full length: nothing lost, never more than WRAP_LINES_MAX lines
   int most = 0;
@@ -683,6 +711,7 @@ int main() {
   testBounds();
   testUnmappedAsBefore();
   testWrap();
+  testSourceLimit();
   if (failures) {
     printf("%d of %ld check(s) failed\n", failures, checks);
     return 1;

@@ -159,7 +159,7 @@ const char* translit(int32_t cp, char buf[4]) {
 
 // Strict UTF-8 (Unicode 3.9, Table 3-7). An ill-formed piece is the longest start of a well-formed sequence there
 // is, or one byte: what U+FFFD substitution of maximal subparts replaces, so each shows as one '?'.
-int utf8Next(const uint8_t* p, int32_t* cp) {
+int utf8Next(const uint8_t* p, int avail, int32_t* cp) {
   uint8_t b0 = p[0];
   if (b0 < 0x80) {
     *cp = b0;
@@ -187,7 +187,7 @@ int utf8Next(const uint8_t* p, int32_t* cp) {
   }
   int i = 1;
   for (; i <= need; i++) {
-    uint8_t b = p[i];   // a NUL fails the range check, so nothing past the terminator is read
+    uint8_t b = i < avail ? p[i] : 0;   // a NUL (or the end) fails the range check: nothing past either is read
     if (b < lo || b > hi) {
       *cp = -1;
       return i;
@@ -200,12 +200,14 @@ int utf8Next(const uint8_t* p, int32_t* cp) {
   return i;
 }
 
-void toAscii(char* dest, const char* src, int max_len) {
-  int n = 0;
+void toAscii(char* dest, const char* src, int max_len, int src_max) {
+  int n = 0, left = src_max;
   const uint8_t* p = (const uint8_t*)src;
-  while (*p && n < max_len) {
+  while (left > 0 && *p && n < max_len) {
     int32_t cp;
-    p += utf8Next(p, &cp);
+    int used = utf8Next(p, left, &cp);
+    p += used;
+    left -= used;
     char buf[4];
     const char* s = translit(cp, buf);
     if (!s) s = "?";
@@ -219,7 +221,7 @@ void toAscii(char* dest, const char* src, int max_len) {
 
 int wrapText(const char* src, Line out[], int max, uint16_t color) {
   char s[ASCII_MAX(WRAP_SRC_MAX) + 1];
-  toAscii(s, src, ASCII_MAX(WRAP_SRC_MAX));
+  toAscii(s, src, ASCII_MAX(WRAP_SRC_MAX), WRAP_SRC_MAX);
   int n = 0, len = strlen(s), pos = 0;
   while (pos < len && n < max) {
     int take = len - pos;
