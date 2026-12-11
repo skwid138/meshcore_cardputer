@@ -64,16 +64,21 @@ void drawStatus(const char* title) {
     }
   }
 
-  // RSSI of the last packet heard, as 4 bars
+  // RSSI of the last packet heard, as 4 bars; a cross when there's no radio this boot (4 RAD says why)
   int bars = 0;
   if (radio_ok && radio_driver.getPacketsRecv() > 0) {
     float rssi = radio_driver.getLastRSSI();
     bars = rssi >= -90 ? 4 : rssi >= -100 ? 3 : rssi >= -110 ? 2 : rssi >= -120 ? 1 : 0;
   }
-  for (int b = 0; b < 4; b++) {
-    int h = 3 + b * 3;
-    if (b < bars) canvas.fillRect(129 + b * 4, 14 - h, 3, h, C_BG);
-    else canvas.fillRect(129 + b * 4, 13, 3, 1, C_BG);
+  if (!radio_ok) {
+    canvas.drawLine(131, 4, 141, 12, C_BG);
+    canvas.drawLine(131, 12, 141, 4, C_BG);
+  } else {
+    for (int b = 0; b < 4; b++) {
+      int h = 3 + b * 3;
+      if (b < bars) canvas.fillRect(129 + b * 4, 14 - h, 3, h, C_BG);
+      else canvas.fillRect(129 + b * 4, 13, 3, 1, C_BG);
+    }
   }
   canvas.drawFastVLine(149, 3, 10, C_BG);
 
@@ -335,7 +340,9 @@ void uiBegin() {
   batt_pct = board.battPercent();
   seen_added = msg_added;
   go(prefs.onboarded ? S_INBOX : S_REGION);
-  if (!radio_ok) toast("RADIO FAIL: check LoRa Cap");
+  if (!radio_ok) toast(radio_status.state() == RADIO_NO_CAP ? "Radio unavailable: no LoRa Cap"
+                       : radio_status.state() == RADIO_CAP_FAULT ? "Radio unavailable: Cap fault"
+                       : "Radio unavailable: init failed");
   wake();
 }
 
