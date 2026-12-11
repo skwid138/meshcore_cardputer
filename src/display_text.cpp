@@ -4,6 +4,8 @@
 
 // What text shows as. Letters lose their marks, language-neutral (ä -> a, not ae), as CLDR's Latin-ASCII transform
 // does (unicode-org/cldr, common/transforms/Latin-ASCII.xml, release-47); symbols get their usual ASCII spelling.
+// The letter tables are derived from that CLDR data: Copyright © 2004-2025 Unicode, Inc., under the Unicode License
+// v3 (SPDX-License-Identifier: Unicode-3.0); its notice is in LICENSE-UNICODE.
 // Where these tables differ from CLDR, on purpose:
 //  - em dash and horizontal bar -> "--", not "-": phones turn a typed "--" into an em dash;
 //  - low-9 quotes („ ‚) -> " and ', not ,, and ,: they open a quote;
