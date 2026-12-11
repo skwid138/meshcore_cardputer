@@ -128,12 +128,14 @@ static void testKeyboardAcks() {
   int before = st.ack_next;
   expectAck(st, *z);
   CHECK(st.ack_next == before);
-  Msg* in = msgAdd();   // a received message with the same conversation, second and text never takes an ACK
+  Msg* again = keyboardDM(st, 1, 1800000000, "typed");
+  Msg* in = msgAdd();   // a received message with the same conversation, second and text is never ours
   memcpy(in->conv, msgs[0].conv, CONV_ID_LEN);
   in->sender_ts = 1800000000;
   snprintf(in->text, sizeof(in->text), "typed");
-  Msg* again = keyboardDM(st, 1, 1800000000, "typed");
   CHECK(findSent(msgs[0].conv, 1800000000, msgTextHash(*in)) == again);
+  CHECK(ackRecv(st, again->ack));
+  CHECK(again->status == ST_ACKED && in->status == ST_RECV);
 }
 
 // One second can carry two messages to one contact (a quick reply, then a typed one). Before, an ACK marked the
@@ -243,6 +245,21 @@ static void testEchoes() {
   msgRemove(5);
   echoRx(st, h2);   // and with neither left, nowhere
   for (int i = 0; i < msg_count; i++) CHECK(msgs[i].attempt == (i == 0 ? 1 : i == 1 ? 3 : i == 4 ? 99 : 0));
+}
+
+// "The same message again" (one packet, keep waiting for it) is the same channel, second and text
+static void testEchoSameMessage() {
+  resetLog();
+  SentState st = {};
+  keyboardChan(st, 0, 1800000000, "hello");
+  keyboardChan(st, 0, 1800000001, "hello");   // the next second: another packet
+  CHECK(st.echo == ECHO_OFF);
+  keyboardChan(st, 0, 1800000002, "hello");
+  keyboardChan(st, 1, 1800000002, "hello");   // another channel: another packet
+  CHECK(st.echo == ECHO_OFF);
+  keyboardChan(st, 0, 1800000003, "hello");
+  keyboardChan(st, 0, 1800000003, "hello");   // the same packet
+  CHECK(st.echo == ECHO_WAIT_TX);
 }
 
 // A record read back from flash is not trusted to end its text: hashing it stays inside it
@@ -677,12 +694,20 @@ static void testOnlyItsReply() {
 }
 
 // Frames straight to the tap, each followed by the reply that would accept a well-formed send
+// (each frame copied into memory of exactly its length, so reading past it is an error the sanitizer reports)
 static bool accepted(const uint8_t* f, size_t len, const uint8_t* reply, size_t reply_len) {
   AppCmd c;
   memset(&c, 0xEE, sizeof(c));
-  appCommand(c, f, len);
+  uint8_t* frame = new uint8_t[len ? len : 1];
+  memcpy(frame, f, len);
+  appCommand(c, len ? frame : frame + 1, len);
+  delete[] frame;
+  uint8_t* r = new uint8_t[reply_len ? reply_len : 1];
+  memcpy(r, reply, reply_len);
   AppSend s;
-  return appReply(c, reply, reply_len, s);
+  bool ok = appReply(c, reply_len ? r : r + 1, reply_len, s);
+  delete[] r;
+  return ok;
 }
 
 static void testMalformedFrames() {
@@ -694,14 +719,20 @@ static void testMalformedFrames() {
   for (size_t len = 0; len <= 13; len++) CHECK(!accepted(f, len, sent, 10));   // the engine needs one text byte
   CHECK(accepted(f, 14, sent, 10));
   CHECK(!accepted(f, 14, sent, 9));
-  CHECK(!accepted(f, 14, sent, 11));
+  static const uint8_t sent11[11] = { 6, 1, 1, 2, 3, 4, 0, 0, 0, 0, 0 };
+  CHECK(!accepted(f, 14, sent11, 11));
   CHECK(!accepted(f, 14, ok, 1));
+  static const uint8_t other10[10] = { 0x88, 1, 1, 2, 3, 4, 0, 0, 0, 0 };   // as long as RESP_CODE_SENT, not it
+  CHECK(!accepted(f, 14, other10, 10));
   CHECK(!accepted(f, APP_FRAME_MAX + 1, sent, 10));   // longer than any frame: not taken
   f[0] = 3;
   for (size_t len = 0; len <= 6; len++) CHECK(!accepted(f, len, ok, 1));   // no timestamp: never logged
   CHECK(accepted(f, 7, ok, 1));   // a header and no text: "<name>: " went on air
   CHECK(!accepted(f, 7, ok, 0));
   CHECK(!accepted(f, 7, sent, 10));
+  static const uint8_t disabled[1] = { 15 };   // RESP_CODE_DISABLED: one byte, not OK
+  CHECK(!accepted(f, 7, disabled, 1));
+  CHECK(!accepted(f, APP_FRAME_MAX + 1, ok, 1));   // longer than any frame: not taken
   uint8_t ok2[2] = { 0, 0 };
   CHECK(!accepted(f, 7, ok2, 2));
   for (uint8_t type = 1; type < 4; type++) {
@@ -779,6 +810,17 @@ static void testChannelText() {
   w->chan(APP_TXT_PLAIN, 0, 1800000003, "before\0after", 12);
   CHECK(strcmp(msgs[3].text, "Tester: before") == 0 && strcmp(w->engine.tx[3].text, "Tester: before") == 0);
   CHECK(msgs[3].text[14] == 0 && msgs[3].text[15] == 0);   // nothing after it is kept
+  // a node name longer than any (NodePrefs holds 31 bytes): the record still holds no more than MAX_TEXT_LEN
+  char name[200];
+  memset(name, 'N', sizeof(name) - 1);
+  name[sizeof(name) - 1] = 0;
+  AppSend s = {};
+  s.text = (const uint8_t*)"text";
+  s.text_len = 4;
+  uint8_t conv[CONV_ID_LEN];
+  channelConv(conv, 0);
+  Msg* m = logAppSend(w->st, s, conv, name, 1);
+  CHECK(m && strlen(m->text) == 160 && m->text[157] == 'N' && m->text[158] == ':');
   delete w;
 }
 
@@ -1074,6 +1116,7 @@ int main() {
   testAckTableFull();
   testEvictedRecord();
   testEchoes();
+  testEchoSameMessage();
   testUnterminatedRecord();
   // the phone app's sends
   testDmLogged();
