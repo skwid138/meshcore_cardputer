@@ -370,8 +370,11 @@ static void testSymbols() {
     { "℠ ™ № ℹ", "SM TM No i" },
     { "∼≈ ≪≫ ≠≤≥", "~~ <<>> !=<=>=" },
     { "←↑→↓↔⇐⇒⇔", "<-^->v<-><==><=>" },
-    { "©®°±²³¹«»¼½¾£€", "(C)(R)deg+/-^2^3^1<<>>.25.5.75GBPEUR" },
-    { "⁰⁴⁵⁶⁷⁸⁹ ₀₁₂₃₄₅₆₇₈₉", "^0^4^5^6^7^8^9 0123456789" },
+    { "©®°±² ³ ¹«»¼½¾£€", "(C)(R)deg+/-^2 ^3 ^1<<>>.25.5.75GBPEUR" },
+    { "⁰ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹ ⁺ ⁻ ₀₁₂₃₄₅₆₇₈₉", "^0 ^4 ^5 ^6 ^7 ^8 ^9 ^+ ^- 0123456789" },
+    // a run of superscripts is one exponent: one '^'
+    { "10¹², 10⁻³, Ca²⁺, x²³, 2⁶⁴", "10^12, 10^-3, Ca^2+, x^23, 2^64" },
+    { "m² m³", "m^2 m^3" },
     { "ʹʺʻʼʽ ˆˈˋː˜", "'\"''' ^'`:~" },
     { "ÆæÞþßẞ", "AEaeTHthssSS" },
     { "ĲĳŉŒœ", "IJij'nOEoe" },
@@ -390,7 +393,7 @@ static void testSymbols() {
 static void testTableRows() {
   EXPECT_ALL(
     { "\u00A0¡¢£¤¥¦§¨©ª«¬\u00AD®¯", " !cGBP?Y|??" "(C)a<<?(R)?" },   // split: "??(" would be a trigraph
-    { "°±²³´µ¶·¸¹º»¼½¾¿", "deg+/-^2^3'u?.?^1o>>.25.5.75?" },
+    { "°±²³´µ¶·¸¹º»¼½¾¿", "deg+/-^23'u?.?^1o>>.25.5.75?" },
     { "ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏ", "AAAAAAAECEEEEIIII" },
     { "ÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞß", "DNOOOOOxOUUUUYTHss" },
     { "àáâãäåæçèéêëìíîï", "aaaaaaaeceeeeiiii" },
@@ -442,7 +445,7 @@ static void testRangeEdges() {
     { 0x007F, "\x7F" }, { 0x0080, " " }, { 0x009F, " " }, { 0x00A0, " " }, { 0x024F, "y" }, { 0x0250, "?" },
     { 0x1DFF, "" }, { 0x1E00, "A" }, { 0x1EFF, "y" }, { 0x1F00, "?" },
     { 0x206F, "" }, { 0x2070, "^0" }, { 0x2071, "?" }, { 0x2073, "?" }, { 0x2074, "^4" }, { 0x2079, "^9" },
-    { 0x207A, "?" }, { 0x207F, "?" }, { 0x2080, "0" }, { 0x2089, "9" }, { 0x208A, "?" },
+    { 0x207A, "^+" }, { 0x207B, "^-" }, { 0x207C, "?" }, { 0x207F, "?" }, { 0x2080, "0" }, { 0x2089, "9" }, { 0x208A, "?" },
     { 0xFF00, "?" }, { 0xFF01, "!" }, { 0xFF5E, "~" }, { 0xFF5F, "?" },
     { 0x1F1E5, "?" }, { 0x1F1E6, "A" }, { 0x1F1FF, "Z" }, { 0x1F200, "?" },
     // shown as nothing
@@ -510,23 +513,30 @@ static void testInvisibleAndControls() {
 // ---------------------------------------------------------------- bounds
 
 // What toAscii(src, max_len) must give: the whole mappings, in order, up to the first that doesn't fit.
+// A superscript continuing a run of them loses its '^'.
+static bool isSuperscript(int32_t cp) {
+  return cp == 0xB2 || cp == 0xB3 || cp == 0xB9 || cp == 0x2070 || (cp >= 0x2074 && cp <= 0x207B);
+}
 static std::string model(const std::string& src, int max_len) {
   std::string out;
   const uint8_t* p = (const uint8_t*)src.c_str();
+  bool run = false;
   while (*p) {
     int32_t cp;
     p += utf8Next(p, 4, &cp);
     char buf[4];
     const char* t = translit(cp, buf);
     std::string s = t ? t : "?";
+    if (isSuperscript(cp) && run) s = s.substr(1);
     if ((int)(out.size() + s.size()) > max_len) break;
     out += s;
+    run = isSuperscript(cp);
   }
   return out;
 }
 
 static std::string randomText(int bytes) {   // ASCII, spaces, expanding and shrinking code points, broken pieces
-  static const char* PIECES[] = { "a", "Z", " ", "°", "£", "©", "½", "ß", "…", "’", "—", "€", "‼", "ﬃ", "é", "é",
+  static const char* PIECES[] = { "a", "Z", " ", "²", "⁻", "°", "£", "©", "½", "ß", "…", "’", "—", "€", "‼", "ﬃ", "é", "é",
                                   "​", "­", "\U0001F600", "\U0001F1E9", "Ж", "\xE2\x80", "\x80", "\xC3" };
   std::string s;
   while (true) {
@@ -549,6 +559,8 @@ static void testBounds() {
   CHECK(conv("°", 3) == "deg");
   CHECK(conv("x²", 2) == "x");
   CHECK(conv("x²", 3) == "x^2");
+  CHECK(conv("x¹²", 3) == "x^1");   // a run's next digit is one more char
+  CHECK(conv("x¹²", 4) == "x^12");
   CHECK(conv("ß", 1) == "");
   CHECK(conv("°a", 1) == "");      // stops at the first that doesn't fit, even if a later one would
   CHECK(conv("a​", 1) == "a");

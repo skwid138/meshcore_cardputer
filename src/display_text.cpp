@@ -9,9 +9,9 @@
 //  - low-9 quotes („ ‚) -> " and ', not ,, and ,: they open a quote;
 //  - × -> x, not *: "1920x1080", "2x";
 //  - soft hyphen -> nothing, not "-": it only shows at a line break, and lines here never break there;
-//  - ¹ ² ³ and the other superscript digits -> ^1 ^2 ^3: "10^3", not "103";
 //  - ¼ ½ ¾ -> .25 .5 .75: CLDR's " 1/2" is 4 chars, and "1/2" alone would make "1½" read as "11/2";
-//  - added where CLDR has nothing: ¢ ¥ £ € ° µ ª º · ´ ¦, bullets, arrows, ≤ ≥ ≠ ≈ ∼, ‽, ℠ ™, subscript digits,
+//  - added where CLDR has nothing: ¢ ¥ £ € ° µ ª º · ´ ¦, bullets, arrows, ≤ ≥ ≠ ≈ ∼ ∗, ‽, ℠ ™, subscript digits,
+//    superscript digits and signs (^2, one '^' per run: "10^12", not "1012"),
 //    the zero-width space (a space) and a flag's regional indicators (its letters).
 // No mapping is longer than 3 chars, which is what ASCII_MAX in the header relies on.
 
@@ -72,7 +72,7 @@ struct Spelling { uint16_t cp; char text[4]; };
 static const Spelling SPELLINGS[] = {
   // Latin letters and signs of more than one char
   { 0x00A3, "GBP" }, { 0x00A9, "(C)" }, { 0x00AB, "<<" }, { 0x00AE, "(R)" }, { 0x00B0, "deg" }, { 0x00B1, "+/-" },
-  { 0x00B2, "^2" }, { 0x00B3, "^3" }, { 0x00B9, "^1" }, { 0x00BB, ">>" }, { 0x00BC, ".25" }, { 0x00BD, ".5" },
+  { 0x00BB, ">>" }, { 0x00BC, ".25" }, { 0x00BD, ".5" },
   { 0x00BE, ".75" }, { 0x00C6, "AE" }, { 0x00DE, "TH" }, { 0x00DF, "ss" }, { 0x00E6, "ae" }, { 0x00FE, "th" },
   { 0x0132, "IJ" }, { 0x0133, "ij" }, { 0x0149, "'n" }, { 0x0152, "OE" }, { 0x0153, "oe" }, { 0x0195, "hv" },
   { 0x01A2, "OI" }, { 0x01A3, "oi" }, { 0x01C4, "DZ" }, { 0x01C5, "Dz" }, { 0x01C6, "dz" }, { 0x01C7, "LJ" },
@@ -125,6 +125,17 @@ static const Range SPACES[] = {
 
 static char cell(const char* table, uint32_t i) { return table[i] == '_' ? 0 : table[i]; }
 
+// Superscript digits and signs show as '^' and the char (10³ -> 10^3). toAscii() writes the '^' only at the start of a
+// run, so 10¹² is 10^12 and 10⁻³ is 10^-3.
+static char superscript(uint32_t c) {
+  if (c == 0x00B9) return '1';
+  if (c == 0x00B2 || c == 0x00B3) return (char)('2' + c - 0x00B2);
+  if (c == 0x2070 || (c >= 0x2074 && c <= 0x2079)) return (char)('0' + c - 0x2070);
+  if (c == 0x207A) return '+';
+  if (c == 0x207B) return '-';
+  return 0;
+}
+
 static bool inRanges(const Range* r, int n, uint32_t c) {
   for (int i = 0; i < n; i++)
     if (c >= r[i].lo && c <= r[i].hi) return true;
@@ -149,9 +160,9 @@ const char* translit(int32_t cp, char buf[4]) {
     buf[1] = 0;
     return buf;
   }
-  if (c == 0x2070 || (c >= 0x2074 && c <= 0x2079)) {   // superscript digits: ^0, ^4 .. ^9 (¹ ² ³ are Latin-1)
+  if (char sup = superscript(c)) {
     buf[0] = '^';
-    buf[1] = (char)('0' + c - 0x2070);
+    buf[1] = sup;
     buf[2] = 0;
     return buf;
   }
@@ -207,6 +218,7 @@ int utf8Next(const uint8_t* p, int avail, int32_t* cp) {
 
 void toAscii(char* dest, const char* src, int max_len, int src_max) {
   int n = 0, left = src_max;
+  bool sup_run = false;   // the code point before was a superscript
   const uint8_t* p = (const uint8_t*)src;
   while (left > 0 && *p && n < max_len) {
     int32_t cp;
@@ -216,10 +228,13 @@ void toAscii(char* dest, const char* src, int max_len, int src_max) {
     char buf[4];
     const char* s = translit(cp, buf);
     if (!s) s = "?";
+    bool sup = cp > 0 && superscript((uint32_t)cp);
+    if (sup && sup_run) s++;   // one '^' per run
     int len = strlen(s);
     if (n + len > max_len) break;   // whole or not at all
     memcpy(dest + n, s, len);
     n += len;
+    sup_run = sup;
   }
   dest[n] = 0;
 }
