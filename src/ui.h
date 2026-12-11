@@ -32,6 +32,8 @@ extern M5Canvas canvas;
 extern const uint8_t BRIGHTNESS_LEVELS[4];
 extern const uint16_t SCREEN_OFF_SECS[6];   // 0 = never
 extern bool radio_ok;
+#define NO_RADIO_SEND  "Radio unavailable: not sent"   // a send refused without a radio (nothing is kept for later)
+#define NO_RADIO_SAVED "Saved (radio unavailable)"     // a radio setting stored for the next boot with the Cap
 #define BATT_EMPTY_MV  3300   // power off below this (the 0 % mark); warnings at 10 % and 5 %
 extern uint32_t loop_max_ms;   // longest loop() since the test tab's stats reset
 
