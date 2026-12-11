@@ -38,6 +38,10 @@ struct Line { char text[COLS + 1]; uint16_t color; };
 // at most WRAP_SRC_MAX bytes of src: a message's text field is that long, and one read back damaged may have no NUL.
 int wrapText(const char* src, Line out[], int max, uint16_t color);
 
+// A list row: the ASCII form of right (NULL = none), at most COLS chars, goes against the right edge; left gets what
+// is left of the row, a space apart, so the two never touch. l and r need COLS + 1 bytes each.
+void rowText(char* l, char* r, const char* left, const char* right);
+
 // Exposed for the tests. Decodes one code point strictly (no overlong forms, surrogates or values past U+10FFFF)
 // from at most avail >= 1 bytes: returns the bytes used (at least 1, never past a NUL or avail), and sets *cp to -1
 // for an ill-formed piece.

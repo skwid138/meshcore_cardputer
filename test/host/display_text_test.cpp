@@ -759,6 +759,35 @@ static void testWrap() {
   printf("  random messages: up to %d lines (room for %d)\n", most, WRAP_LINES_MAX);
 }
 
+// A list row: the right part against the right edge, the left part in what is left, a space apart.
+static void testRows() {
+  static const char* RIGHT[] = { NULL, "", "5m", "*12", "Zoë’s nœud 🌲", "\U0001F1FA\U0001F1F8", "°°°°°°°°°°°°°°°",
+                                 "abcdefghijklmnopqrstuvwxyz0123", "abcdefghijklmnopqrstuvwxyz01234" };
+  for (int t = 0; t < 20000; t++) {
+    std::string left = randomText(rnd() % 50);
+    const char* right = RIGHT[rnd() % (sizeof(RIGHT) / sizeof(RIGHT[0]))];
+    char l[COLS + 1 + 8], r[COLS + 1 + 8];
+    memset(l, '#', sizeof(l));
+    memset(r, '#', sizeof(r));
+    char* lh = exactCopy(left);
+    char* rh = right ? exactCopy(right) : NULL;
+    rowText(l, r, lh, rh);
+    for (int i = COLS + 1; i < COLS + 1 + 8; i++) CHECK(l[i] == '#' && r[i] == '#');
+    std::string rs = right ? model(right, COLS) : "";
+    CHECK(r == rs);
+    int rl = (int)rs.size();
+    CHECK(l == model(left, COLS - (rl ? rl + 1 : 0)));
+    CHECK(!l[0] || !rl || (int)strlen(l) + 1 + rl <= COLS);   // the two never touch
+    free(lh);
+    free(rh);
+  }
+  char l[COLS + 1], r[COLS + 1];
+  rowText(l, r, "Name", "Zoë’s nœud 🌲");
+  CHECK(strcmp(l, "Name") == 0 && strcmp(r, "Zoe's noeud ?") == 0);
+  rowText(l, r, "Name", "abcdefghijklmnopqrstuvwxyz01234");   // too long: its first COLS chars, no left part
+  CHECK(l[0] == 0 && strcmp(r, "abcdefghijklmnopqrstuvwxyz0123") == 0);
+}
+
 // ASCII text (the same in both toAscii()s) breaks into exactly the lines v0.5.0 made.
 static void testBreaksAsBefore() {
   struct Case { std::string in; int lines; };
@@ -811,6 +840,7 @@ int main() {
   testUnmappedAsBefore();
   testWrap();
   testBreaksAsBefore();
+  testRows();
   testSourceLimit();
   if (failures) {
     printf("%d of %ld check(s) failed\n", failures, checks);

@@ -254,6 +254,12 @@ void toAscii(char* dest, const char* src, int max_len, int src_max) {
   dest[n] = 0;
 }
 
+void rowText(char* l, char* r, const char* left, const char* right) {
+  toAscii(r, right ? right : "", COLS);
+  int right_len = strlen(r);
+  toAscii(l, left, COLS - (right_len ? right_len + 1 : 0));
+}
+
 int wrapText(const char* src, Line out[], int max, uint16_t color) {
   char s[ASCII_MAX(WRAP_SRC_MAX) + 1];
   toAscii(s, src, ASCII_MAX(WRAP_SRC_MAX), WRAP_SRC_MAX);

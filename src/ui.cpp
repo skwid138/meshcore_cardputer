@@ -104,12 +104,10 @@ void drawRow(int row, bool sel, const char* left, const char* right, uint16_t co
   int y = BODY_Y + row * ROW_H;
   if (sel) canvas.fillRect(0, y, SCR_W, ROW_H, color);
   canvas.setTextColor(sel ? C_BG : color);
-  char r[COLS + 1], l[COLS + 1];
-  toAscii(r, right ? right : "", COLS);   // names show on the right too (Settings, contact details)
-  int right_len = strlen(r);
-  toAscii(l, left, COLS - (right_len ? right_len + 1 : 0));
+  char l[COLS + 1], r[COLS + 1];
+  rowText(l, r, left, right);   // names show on the right too (Settings, contact details)
   canvas.drawString(l, 0, y);
-  if (right_len) canvas.drawString(r, SCR_W - right_len * 8, y);
+  if (r[0]) canvas.drawString(r, SCR_W - (int)strlen(r) * 8, y);
 }
 
 void listMove(int& sel, int& top, int count, const Key& k) {
