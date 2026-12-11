@@ -6,7 +6,11 @@
 
 ChatClient client;
 
-static_assert(MAX_HASH_SIZE == ECHO_HASH_LEN, "sent_msgs.h keeps MeshCore's packet hashes");
+// sent_msgs.cpp reads the engine's send commands and replies, and keeps packet hashes and texts in their sizes: check
+// them in MyMesh.cpp again before moving to another protocol version.
+static_assert(FIRMWARE_VER_CODE == 14, "check the frames sent_msgs.h reads against the new MyMesh.cpp");
+static_assert(MAX_FRAME_SIZE == APP_FRAME_MAX && TXT_TYPE_PLAIN == APP_TXT_PLAIN, "sent_msgs.h frames");
+static_assert(MAX_HASH_SIZE == ECHO_HASH_LEN, "sent_msgs.h packet hash");
 
 void onRadioRx(const uint8_t* raw, int len, float snr) { client.packetIn(raw, len, snr); }
 void onRadioTx(const uint8_t* raw, int len) { client.packetOut(raw, len); }
@@ -271,7 +275,7 @@ void ChatClient::onChannelMessageRecv(mesh::Packet* pkt, ChannelDetails& channel
 
 void ChatClient::onACKRecv(uint32_t ack_crc) {
   if (Serial) Serial.printf("ack %08x\n", (unsigned)ack_crc);
-  ackRecv(sent, ack_crc);   // ours or not
+  ackRecv(sent, ack_crc);   // ours (typed here or sent by the app) or not
 }
 
 // ---- send ----
@@ -323,6 +327,19 @@ void ChatClient::sendDMAttempt(Msg& m, ContactInfo& to) {
     expectAck(sent, m);
   }
   msgsChanged();
+}
+
+// The engine accepted a text message from the phone app and has sent it (AppSendTap): log it as sent by the app. It
+// is never retried from here (not ST_SENDING): the app retries, and a retry updates the same record.
+void ChatClient::onAppSend(const AppSend& s) {
+  uint8_t conv[CONV_ID_LEN] = {};
+  if (!s.dm) {
+    ChannelDetails ch;
+    if (!the_mesh.getChannel(s.channel, ch)) return;   // the engine has just sent to it, so this is not expected
+    convOfChannel(conv, ch.channel);
+  }
+  Msg* m = logAppSend(sent, s, conv, node().node_name, now());
+  if (m && Serial) Serial.printf("app %s logged, attempt %d\n", s.dm ? "DM" : "channel msg", s.attempt);
 }
 
 void ChatClient::checkDMRetries() {
@@ -480,7 +497,7 @@ void ChatClient::testCollect() {   // what the previous round got
   } else if (test_kind == TEST_ECHO) {
     for (int i = msgCount() - 1; i >= 0; i--) {
       Msg* m = msgAt(i);
-      if (!m->out || m->sender_ts != test_echo_ts || m->conv[0] != CONV_CHANNEL) continue;
+      if (m->out != OUT_DEVICE || m->sender_ts != test_echo_ts || m->conv[0] != CONV_CHANNEL) continue;
       if (m->attempt) { r.ok++; r.count += m->attempt; }
       break;
     }

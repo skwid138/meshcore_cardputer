@@ -10,6 +10,7 @@
 #define CONV_ID_LEN   7       // [0] = CONV_*, [1..6] = contact pubkey prefix / channel secret prefix
 enum { CONV_CHANNEL = 1, CONV_DM = 2 };
 enum { ST_RECV = 0, ST_SENDING, ST_SENT, ST_ACKED, ST_FAILED };
+enum { OUT_DEVICE = 1, OUT_APP = 2 };   // Msg.out of a message we sent: typed here / sent by the phone app through us
 
 struct Msg {
   uint32_t ts;          // our clock, for display
@@ -17,7 +18,7 @@ struct Msg {
   uint32_t ack;         // expected ACK crc (outgoing DM)
   uint32_t deadline;    // millis() when the current DM attempt times out
   uint8_t  conv[CONV_ID_LEN];
-  uint8_t  out;         // 1 = sent by us
+  uint8_t  out;         // 0 = received, else sent by us: OUT_DEVICE or OUT_APP (every release reads it as a bool)
   uint8_t  status;      // ST_*
   uint8_t  attempt;      // outgoing DM: retry number. Outgoing channel msg: repeaters heard re-sending it
   uint8_t  unread;

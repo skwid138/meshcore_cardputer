@@ -139,6 +139,7 @@ public:
   bool sendAdvert(bool flood);
   bool sendChannel(int channel_idx, const char* text);
   void sendDM(ContactInfo& to, const char* text);
+  void onAppSend(const AppSend& s);   // the phone app sent a text message through us (AppSendTap)
 
   int  joinChannel(const char* name, const uint8_t* secret, int secret_len);   // index, or -1 if full
   void leaveChannel(int idx);

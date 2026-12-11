@@ -128,8 +128,9 @@ computer, `python3 scripts/wardrive_kml.py wd-*.csv` makes a map for Google Eart
 repeaters with a known location).
 
 **Phone app:** in the MeshCore app, connect to `MeshCore-<your name>` and enter the **App PIN** from 5 SET (new
-each boot unless you set one in the app). Messages you send from one side don't show in the other's history;
-incoming ones show on both.
+each boot unless you set one in the app). Messages you send from the app show in the Cardputer's history too (a DM
+gets `[ok]` once the Cardputer hears its ACK); messages typed on the Cardputer don't show in the app. Incoming ones
+show on both.
 
 Tips: press G0 once after setup so others can add you. A channel message stuck at `[sent]` wasn't heard re-sent
 by any repeater. Indoors, repeaters often can't hear you: try a window or outdoors. Change the time zone in SET

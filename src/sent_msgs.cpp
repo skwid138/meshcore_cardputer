@@ -100,3 +100,99 @@ void echoRx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]) {
   msgsChanged();
   msg_seq++;
 }
+
+// ---- the app's sends, seen on the link
+
+static uint32_t le32(const uint8_t* p) {
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+void appCommand(AppCmd& c, const uint8_t* frame, size_t len) {
+  c.len = 0;   // a new read: the previous command has had its reply
+  if (len < 2 || len > APP_FRAME_MAX || frame[1] != APP_TXT_PLAIN) return;
+  bool dm = frame[0] == APP_CMD_SEND_DM && len > APP_DM_TEXT;
+  bool chan = frame[0] == APP_CMD_SEND_CHAN && len >= APP_CHAN_TEXT;
+  if (!dm && !chan) return;
+  memcpy(c.frame, frame, len);
+  c.len = len;
+}
+
+bool appReply(AppCmd& c, const uint8_t* frame, size_t len, AppSend& s) {
+  size_t n = c.len;
+  c.len = 0;   // whatever the engine wrote first was the reply to it
+  if (n == 0 || len == 0) return false;
+  const uint8_t* cmd = c.frame;
+  memset(&s, 0, sizeof(s));
+  s.sender_ts = le32(&cmd[3]);
+  if (cmd[0] == APP_CMD_SEND_DM) {
+    if (frame[0] != APP_RESP_SENT || len != APP_SENT_LEN) return false;
+    s.dm = true;
+    s.attempt = cmd[2];
+    memcpy(s.key, &cmd[7], APP_KEY_LEN);
+    s.ack = le32(&frame[2]);
+    s.text = &cmd[APP_DM_TEXT];
+    const uint8_t* nul = (const uint8_t*)memchr(s.text, 0, n - APP_DM_TEXT);   // the engine sends up to here
+    s.text_len = nul ? (size_t)(nul - s.text) : n - APP_DM_TEXT;
+    return s.text_len <= MSG_TEXT_LEN;   // the engine refuses longer text, so this is just in case
+  }
+  if (frame[0] != APP_RESP_OK || len != 1) return false;
+  s.channel = cmd[2];
+  s.text = &cmd[APP_CHAN_TEXT];
+  s.text_len = n - APP_CHAN_TEXT;
+  return true;
+}
+
+// ---- the app's sends, logged
+
+Msg* logAppSend(SentState& st, const AppSend& s, const uint8_t chan_conv[], const char* node_name, uint32_t now) {
+  uint8_t conv[CONV_ID_LEN];
+  char text[MSG_TEXT_LEN + 1];
+  if (s.dm) {
+    if (s.text_len > MSG_TEXT_LEN) return NULL;
+    conv[0] = CONV_DM;   // as convOfContact
+    memcpy(&conv[1], s.key, APP_KEY_LEN);
+    memcpy(text, s.text, s.text_len);
+    text[s.text_len] = 0;
+  } else {
+    // as it goes on air (BaseChatMesh::sendGroupMessage): "<name>: <text>", the text cut to MAX_TEXT_LEN in all
+    memcpy(conv, chan_conv, CONV_ID_LEN);
+    size_t name_len = 0;
+    while (name_len < MSG_TEXT_LEN - 2 && node_name[name_len]) name_len++;
+    size_t prefix = name_len + 2, len = s.text_len;
+    if (prefix + len > MSG_TEXT_LEN) len = MSG_TEXT_LEN - prefix;
+    memcpy(text, node_name, name_len);
+    text[name_len] = ':';
+    text[name_len + 1] = ' ';
+    memcpy(&text[prefix], s.text, len);
+    text[prefix + len] = 0;   // a NUL in the text ends it here as it does for every receiver
+  }
+
+  Msg* m = NULL;
+  for (int i = msgCount() - 1; i >= 0 && !m; i--) {
+    Msg* d = msgAt(i);
+    if (d->out == OUT_APP && d->sender_ts == s.sender_ts && memcmp(d->conv, conv, CONV_ID_LEN) == 0 &&
+        strncmp(d->text, text, sizeof(d->text)) == 0) m = d;
+  }
+  if (m) {   // the app sent it again: still one message. Its status stays (an ACKed one stays ACKed)
+    if (s.dm) {
+      m->attempt = s.attempt;
+      m->ack = s.ack;
+      msgsChanged();
+    }
+  } else {
+    m = msgAdd();
+    memcpy(m->conv, conv, CONV_ID_LEN);
+    m->ts = now;
+    m->sender_ts = s.sender_ts;
+    m->out = OUT_APP;
+    m->status = ST_SENT;
+    if (s.dm) {
+      m->attempt = s.attempt;
+      m->ack = s.ack;
+    }
+    memcpy(m->text, text, strlen(text) + 1);
+  }
+  if (s.dm) expectAck(st, *m);
+  else echoArm(st, *m);
+  return m;
+}
