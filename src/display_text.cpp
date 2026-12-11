@@ -11,7 +11,8 @@
 //  - soft hyphen -> nothing, not "-": it only shows at a line break, and lines here never break there;
 //  - ¹ ² ³ and the other superscript digits -> ^1 ^2 ^3: "10^3", not "103";
 //  - ¼ ½ ¾ -> .25 .5 .75: CLDR's " 1/2" is 4 chars, and "1/2" alone would make "1½" read as "11/2";
-//  - added where CLDR has nothing: ¢ ¥ £ € ° µ ª º · ´ ¦, bullets, arrows, ≤ ≥ ≠ ≈ ∼, ‽, ℠ ™, subscript digits.
+//  - added where CLDR has nothing: ¢ ¥ £ € ° µ ª º · ´ ¦, bullets, arrows, ≤ ≥ ≠ ≈ ∼, ‽, ℠ ™, subscript digits,
+//    the zero-width space (a space) and a flag's regional indicators (its letters).
 // No mapping is longer than 3 chars, which is what ASCII_MAX in the header relies on.
 
 // U+00A0..U+024F (Latin-1 Supplement, Latin Extended-A and -B): the one char each shows as. '_' = something else,
@@ -99,8 +100,9 @@ static const Spelling SPELLINGS[] = {
 
 struct Range { uint32_t lo, hi; };
 
-// Shown as nothing: marks drawn on the char before (so "e" + U+0301 shows as "e", like é), joiners, direction marks,
-// variation selectors, emoji skin tones and tags. An emoji with them stays one '?'.
+// Shown as nothing: combining marks (so "e" + U+0301 shows as "e", like é), the soft hyphen, joiners and other
+// invisible format characters (direction marks, invisible operators, the byte order mark), variation selectors, emoji
+// skin tones and tags. An emoji with them stays one '?'.
 // Embeddings, overrides and isolates (U+202A..U+202E, U+2066..U+2069) are not here: other screens show the text
 // reordered by them, so they stay visible as '?'.
 static const Range NOTHING[] = {
