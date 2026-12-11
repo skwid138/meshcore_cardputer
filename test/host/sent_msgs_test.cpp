@@ -198,7 +198,7 @@ static void testEvictedRecord() {
   SentState st = {};
   uint32_t ack = keyboardDM(st, 0, 1800000000, "pushed out")->ack;
   keyboardDM(st, 1, 1800000001, "stays");
-  msgRemove(0);   // a busy channel pushed it out of the log
+  msgRemove(0);   // pushed out of the full log
   CHECK(ackRecv(st, ack));   // expected, but its message is gone: nothing else is marked
   CHECK(msg_count == 1 && msgs[0].status == ST_SENDING);
 }
@@ -859,9 +859,9 @@ static void testMalformedFrames() {
     f[0] = 3;
   }
   f[1] = 0;
-  for (uint8_t code = 0; code < 255; code++) {   // no other command waits for a reply
+  for (int code = 0; code < 256; code++) {   // no other command waits for a reply
     if (code == 2 || code == 3) continue;
-    f[0] = code;
+    f[0] = (uint8_t)code;
     CHECK(!accepted(f, 20, ok, 1) && !accepted(f, 20, sent, 10));
   }
   // nothing waits before any command was read, and a reply of length 0 is read as nothing
@@ -887,7 +887,7 @@ static void testMalformedFrames() {
 
 static void testChannelText() {
   // what is logged is what went on air: every text length around the cut, and every name length
-  for (int name_len = 1; name_len <= 31; name_len += 5) {
+  for (int name_len = 0; name_len <= 31; name_len += name_len ? 5 : 1) {
     for (int text_len = 0; text_len <= 169; text_len++) {
       World* w = new World();
       memset(w->engine.node_name, 'N', name_len);
@@ -958,6 +958,8 @@ static void testDmText() {
   w->chan(APP_TXT_PLAIN, 0, 1800000004, text, 150);
   w->chan(APP_TXT_PLAIN, 0, 1800000005, "yo");
   CHECK(strcmp(msgs[5].text, "Tester: yo") == 0 && strcmp(w->engine.tx[5].text, "Tester: yo") == 0);
+  w->dm(APP_TXT_PLAIN, 0, 1800000009, 0, text, 161);   // the longest text and a NUL as the frame's last byte
+  CHECK(w->engine.ntx == 7 && msg_count == 7 && strcmp(msgs[6].text, text) == 0);
   delete w;
 }
 
@@ -1064,7 +1066,7 @@ static void testAppEvicted() {
   World* w = new World();
   w->dm(APP_TXT_PLAIN, 0, 1800000000, 0, "old one");
   uint32_t ack = w->lastAck();
-  for (int i = 0; i < MSG_LOG_SIZE; i++) {   // a busy channel pushes it out of the log
+  for (int i = 0; i < MSG_LOG_SIZE; i++) {   // the log fills up and it is pushed out (this stand-in drops the oldest)
     char t[16];
     snprintf(t, sizeof(t), "chatter %d", i);
     w->chan(APP_TXT_PLAIN, 0, 1800000100 + i, t);
@@ -1074,6 +1076,7 @@ static void testAppEvicted() {
   for (int i = 0; i < msg_count; i++) CHECK(msgs[i].status == ST_SENT);
   w->dm(APP_TXT_PLAIN, 1, 1800000000, 0, "old one");   // a retry of it comes back as a new record
   CHECK(msgs[msg_count - 1].out == OUT_APP && strcmp(msgs[msg_count - 1].text, "old one") == 0);
+  CHECK(msgs[msg_count - 1].attempt == 1 && msgs[msg_count - 1].ack == w->lastAck());
   delete w;
 }
 
@@ -1147,6 +1150,21 @@ static void testAppEchoes() {
   delete w;
 }
 
+// Records as every release since v0.2.0 keeps them in /msgs (raw 188-byte records, no header), written out by hand
+// from that layout rather than from this build's struct: ts, sender_ts, ack, deadline (4 bytes each, little-endian),
+// conv (7), out, status, attempt, unread, then the text and NULs to 161 bytes.
+static void fixtureRecord(uint8_t r[188], const uint8_t head[27], const char* text) {
+  memset(r, 0, 188);
+  memcpy(r, head, 27);
+  memcpy(&r[27], text, strlen(text));
+}
+// an app DM to contact 0, retried once, then ACKed: ts 1800000100, sender_ts 1800000000, ack (set apart), deadline 0
+static const uint8_t FIXTURE_DM[27] = { 0x64, 0xD2, 0x49, 0x6B, 0x00, 0xD2, 0x49, 0x6B, 0, 0, 0, 0, 0, 0, 0, 0,
+                                        CONV_DM, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 2, ST_ACKED, 1, 0 };
+// an app channel message on channel 0, not re-sent by any repeater yet: ts 1800000100, sender_ts 1800000001
+static const uint8_t FIXTURE_CHAN[27] = { 0x64, 0xD2, 0x49, 0x6B, 0x01, 0xD2, 0x49, 0x6B, 0, 0, 0, 0, 0, 0, 0, 0,
+                                          CONV_CHANNEL, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 2, ST_SENT, 0, 0 };
+
 static void testPersisted() {
   World* w = new World();
   int saves = saves_requested;
@@ -1154,60 +1172,54 @@ static void testPersisted() {
   CHECK(saves_requested > saves);   // a new record schedules a save
   saves = saves_requested;
   w->dm(APP_TXT_PLAIN, 1, 1800000000, 0, "persist me");
+  uint32_t ack = w->lastAck();
   CHECK(saves_requested > saves);   // so does a retry (attempt and expected ACK)
   saves = saves_requested;
   uint32_t seq = msg_seq;
-  CHECK(ackRecv(w->st, msgs[0].ack));
+  CHECK(ackRecv(w->st, ack));
   CHECK(saves_requested > saves && msg_seq > seq);   // and an ACK, with a redraw
-  w->chan(APP_TXT_PLAIN, 6, 1800000001, "channel line");
-
-  // store.cpp saves the records raw and reads them back raw, setting ST_SENDING to ST_FAILED (msgsLoad, every
-  // release since v0.2.0): app records come back exactly as they were
-  uint8_t file[MSG_LOG_SIZE * sizeof(Msg)];
-  size_t size = msg_count * sizeof(Msg);
-  memcpy(file, msgs, size);
-  Msg loaded[MSG_LOG_SIZE];
-  int n = 0;
-  for (size_t off = 0; off + sizeof(Msg) <= size; off += sizeof(Msg)) {
-    memcpy(&loaded[n], &file[off], sizeof(Msg));
-    if (loaded[n].status == ST_SENDING) loaded[n].status = ST_FAILED;
-    n++;
-  }
-  CHECK(n == 2 && memcmp(loaded, msgs, size) == 0);
-  // the frozen layout, byte by byte: out at 23, status at 24, text at 27
-  const uint8_t* r = &file[0];
-  CHECK(r[23] == 2 && r[24] == ST_ACKED && memcmp(&r[27], "persist me", 11) == 0);
-  uint32_t sender_ts;
-  memcpy(&sender_ts, &r[4], 4);
-  CHECK(sender_ts == 1800000000);
-  r = &file[sizeof(Msg)];
-  CHECK(r[16] == CONV_CHANNEL && r[23] == 2 && r[24] == ST_SENT && r[25] == 0);
-  CHECK(strcmp((const char*)&r[27], "Tester: channel line") == 0);
+  w->chan(APP_TXT_PLAIN, 0, 1800000001, "channel line");
+  // what store.cpp writes (the records as they are in memory) is byte for byte the fixtures
+  uint8_t want[188];
+  fixtureRecord(want, FIXTURE_DM, "persist me");
+  memcpy(&want[8], &ack, 4);
+  CHECK(memcmp(&msgs[0], want, 188) == 0);
+  fixtureRecord(want, FIXTURE_CHAN, "Tester: channel line");
+  CHECK(memcmp(&msgs[1], want, 188) == 0);
   CHECK(noAppRetries());
   delete w;
 }
 
-// Firmware without this change reads app records with the same code it reads its own with (v0.2.0-v0.5.0 all read
-// Msg.out only as a bool, see the release notes of this change). Its predicates, from v0.5.0:
-static bool oldShownAsMine(const Msg& m) { return m.out; }                       // ui_screens.cpp:419 "me"
-static bool oldNotifies(const Msg& m) { return !m.out; }                         // ui.cpp:373 beep and toast
-static bool oldRetries(const Msg& m) { return m.status == ST_SENDING; }          // chat_client.cpp:361
+// Firmware without this change reads app records with the same struct and code it reads its own with: v0.2.0 to
+// v0.5.0 all have this layout and read Msg.out only as a bool (git grep at each tag). msgsLoad (store.cpp:199-207 at
+// v0.5.0) reads the records raw and turns ST_SENDING into ST_FAILED. Its readers of out, at v0.5.0:
+static bool oldShownAsMine(const Msg& m) { return m.out; }                        // ui_screens.cpp:419 "me"
+static bool oldNotifies(const Msg& m) { return !m.out; }                          // ui.cpp:373 beep, toast, wake
+static bool oldRetries(const Msg& m) { return m.status == ST_SENDING; }           // chat_client.cpp:361
 static bool oldShowsRepeats(const Msg& m) { return m.out && m.status == ST_SENT; }   // ui_screens.cpp:438
-static bool oldSkipsInDedup(const Msg& m) { return m.out; }                      // chat_client.cpp:258 incoming
+static bool oldSkipsInDedup(const Msg& m) { return m.out; }                       // chat_client.cpp:258 incoming
+static bool oldSkipsInMention(const Msg& m) { return m.out; }                     // ui_screens.cpp:527 @[sender]
+static bool oldEchoTestCounts(const Msg& m) { return m.out; }                     // chat_client.cpp:512
 
 static void testOldFirmwareReadsIt() {
-  World* w = new World();
-  w->dm(APP_TXT_PLAIN, 0, 1800000000, 0, "for old firmware");
-  w->chan(APP_TXT_PLAIN, 0, 1800000001, "channel too");
-  ackRecv(w->st, msgs[0].ack);
-  for (int i = 0; i < msg_count; i++) {
-    const Msg& m = msgs[i];
-    CHECK(oldShownAsMine(m) && !oldNotifies(m) && !oldRetries(m) && oldSkipsInDedup(m));
-    CHECK(m.status <= ST_FAILED);   // STATUS[] has 5 entries (ui_screens.cpp:436)
-    CHECK(m.unread == 0);
+  uint8_t file[2 * 188];
+  fixtureRecord(file, FIXTURE_DM, "for old firmware");
+  fixtureRecord(&file[188], FIXTURE_CHAN, "Tester: channel too");
+  Msg loaded[2];
+  for (int n = 0; n < 2; n++) {   // msgsLoad
+    memcpy(&loaded[n], &file[n * 188], sizeof(Msg));
+    if (loaded[n].status == ST_SENDING) loaded[n].status = ST_FAILED;
   }
-  CHECK(oldShowsRepeats(msgs[1]) && msgs[0].status == ST_ACKED);   // "[sent]" / "[heard N]", and "[ok]"
-  delete w;
+  for (int n = 0; n < 2; n++) {
+    const Msg& m = loaded[n];
+    CHECK(oldShownAsMine(m) && !oldNotifies(m) && !oldRetries(m) && oldSkipsInDedup(m) && oldSkipsInMention(m));
+    CHECK(m.status <= ST_FAILED && m.status != ST_FAILED);   // STATUS[] has 5 entries (ui_screens.cpp:436)
+    CHECK(m.unread == 0 && m.deadline == 0);
+  }
+  CHECK(loaded[0].status == ST_ACKED && strcmp(loaded[0].text, "for old firmware") == 0);   // "[ok]"
+  CHECK(oldShowsRepeats(loaded[1]) && strcmp(loaded[1].text, "Tester: channel too") == 0);   // "[sent]", "[heard N]"
+  // v0.5.0's echo test would count an app channel record of its test message's second (this build counts only its own)
+  CHECK(oldEchoTestCounts(loaded[1]));
 }
 
 static void testNoExtraTransmissions() {
@@ -1223,7 +1235,8 @@ static void testNoExtraTransmissions() {
     w->engine.loop();
     w->engine.loop();
   }
-  CHECK(w->engine.ntx == commands_sent);   // each command transmitted once, by the engine; the tap sends nothing
+  // the engine transmits once per command it reads: the tap neither repeats nor makes up a command
+  CHECK(w->engine.ntx == commands_sent);
   CHECK(w->app.out_n == commands_sent);    // and one reply each
   CHECK(msg_count == 6);
   CHECK(noAppRetries());
