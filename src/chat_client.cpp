@@ -6,6 +6,8 @@
 
 ChatClient client;
 
+static_assert(MAX_HASH_SIZE == ECHO_HASH_LEN, "sent_msgs.h keeps MeshCore's packet hashes");
+
 void onRadioRx(const uint8_t* raw, int len, float snr) { client.packetIn(raw, len, snr); }
 void onRadioTx(const uint8_t* raw, int len) { client.packetOut(raw, len); }
 
@@ -136,18 +138,10 @@ void ChatClient::packetIn(const uint8_t* raw, int len, float snr) {
     uint8_t hs = pkt.getPathHashSize();
     noteRepeaterSnr(&pkt.path[(hops - 1) * hs], hs, snr);
   }
-  if (pkt.getPayloadType() == PAYLOAD_TYPE_GRP_TXT && echo_ts) {   // a repeater re-sending our channel msg?
+  if (pkt.getPayloadType() == PAYLOAD_TYPE_GRP_TXT && sent.echo == ECHO_COUNT) {   // a repeater re-sending ours?
     uint8_t hash[MAX_HASH_SIZE];
     pkt.calculatePacketHash(hash);   // excludes the path, so it's the same at every hop
-    for (int i = msgCount() - 1; i >= 0 && memcmp(hash, echo_hash, MAX_HASH_SIZE) == 0; i--) {
-      Msg* m = msgAt(i);
-      if (m->out && m->sender_ts == echo_ts && memcmp(m->conv, echo_conv, CONV_ID_LEN) == 0) {
-        if (m->attempt < 99) m->attempt++;
-        msgsChanged();
-        msg_seq++;
-        break;
-      }
-    }
+    echoRx(sent, hash);
   }
   if (!Serial) return;   // USB not connected: don't spend time printing
   Serial.printf("RX %-8s %s hops %d len %d snr %.1f\n", PKT_TYPES[pkt.getPayloadType() & 0x0F],
@@ -157,9 +151,10 @@ void ChatClient::packetIn(const uint8_t* raw, int len, float snr) {
 void ChatClient::packetOut(const uint8_t* raw, int len) {
   mesh::Packet pkt;
   if (!pkt.readFrom(raw, len)) return;
-  if (pkt.getPayloadType() == PAYLOAD_TYPE_GRP_TXT && echo_wait_tx) {   // ours (the app's go out with it unset)
-    pkt.calculatePacketHash(echo_hash);
-    echo_wait_tx = false;
+  if (pkt.getPayloadType() == PAYLOAD_TYPE_GRP_TXT && sent.echo == ECHO_WAIT_TX) {   // the one we wait for
+    uint8_t hash[MAX_HASH_SIZE];
+    pkt.calculatePacketHash(hash);
+    echoTx(sent, hash);
   }
   logPacket(pkt, len, true, 0);
   if (!Serial) return;
@@ -274,26 +269,9 @@ void ChatClient::onChannelMessageRecv(mesh::Packet* pkt, ChannelDetails& channel
   StrHelper::strncpy(m->text, text, sizeof(m->text));
 }
 
-// An ACK may belong to any attempt, and over many flood hops it can arrive after we've retried or given up.
 void ChatClient::onACKRecv(uint32_t ack_crc) {
   if (Serial) Serial.printf("ack %08x\n", (unsigned)ack_crc);
-  for (int a = 0; a < MAX_SENT_ACKS; a++) {
-    SentAck& sa = sent_acks[a];
-    if (sa.ack == 0 || sa.ack != ack_crc) continue;
-    for (int i = msgCount() - 1; i >= 0; i--) {
-      Msg* m = msgAt(i);
-      if (m->out && m->sender_ts == sa.sender_ts && memcmp(m->conv, sa.conv, CONV_ID_LEN) == 0) {
-        if (m->status != ST_ACKED) {
-          m->status = ST_ACKED;
-          msgsChanged();
-          msg_seq++;   // redraw
-        }
-        break;
-      }
-    }
-    sa.ack = 0;
-    return;
-  }
+  ackRecv(sent, ack_crc);   // ours or not
 }
 
 // ---- send ----
@@ -319,11 +297,7 @@ bool ChatClient::sendChannel(int channel_idx, const char* text) {
   snprintf(m->text, sizeof(m->text), "%s: %s", node().node_name, text);
   bool ok = the_mesh.sendGroupMessage(m->sender_ts, ch.channel, node().node_name, text, strlen(text));
   m->status = ok ? ST_SENT : ST_FAILED;
-  if (ok) {   // its hash is taken when it's actually transmitted (packetOut)
-    echo_ts = m->sender_ts;
-    memcpy(echo_conv, m->conv, CONV_ID_LEN);
-    echo_wait_tx = true;
-  }
+  if (ok) echoArm(sent, *m);   // its hash is taken when it's actually transmitted (packetOut)
   return ok;
 }
 
@@ -346,10 +320,7 @@ void ChatClient::sendDMAttempt(Msg& m, ContactInfo& to) {
     m.deadline = millis() + est_timeout;
     if (Serial) Serial.printf("DM attempt %d %s, expect ack %08x, timeout %u ms\n", m.attempt,
                               rc == MSG_SEND_SENT_FLOOD ? "flood" : "direct", (unsigned)m.ack, (unsigned)est_timeout);
-    SentAck& sa = sent_acks[sent_ack_next++ % MAX_SENT_ACKS];
-    sa.ack = m.ack;
-    sa.sender_ts = m.sender_ts;
-    memcpy(sa.conv, m.conv, CONV_ID_LEN);
+    expectAck(sent, m);
   }
   msgsChanged();
 }
