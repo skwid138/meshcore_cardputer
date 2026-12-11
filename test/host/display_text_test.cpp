@@ -33,6 +33,26 @@ static void oldToAscii(char* dest, const char* src, int max_len) {
   dest[n] = 0;
 }
 
+// The chat wrap this replaces (v0.5.0 src/ui_screens.cpp wrap()), kept as the reference for where lines break.
+static int oldWrap(const char* src, Line out[], int max, uint16_t color) {
+  char s[160 + 1];
+  oldToAscii(s, src, 160);
+  int n = 0, len = strlen(s), pos = 0;
+  while (pos < len && n < max) {
+    int take = len - pos;
+    if (take > COLS) {
+      take = COLS;
+      for (int i = COLS; i > COLS / 2; i--) if (s[pos + i] == ' ') { take = i; break; }
+    }
+    memcpy(out[n].text, &s[pos], take);
+    out[n].text[take] = 0;
+    out[n++].color = color;
+    pos += take;
+    while (s[pos] == ' ') pos++;
+  }
+  return n;
+}
+
 // src in a heap block of exactly its size, so the sanitizer sees any read past the terminator.
 static char* exactCopy(const std::string& s) {
   char* h = (char*)malloc(s.size() + 1);
@@ -739,7 +759,45 @@ static void testWrap() {
   printf("  random messages: up to %d lines (room for %d)\n", most, WRAP_LINES_MAX);
 }
 
+// ASCII text (the same in both toAscii()s) breaks into exactly the lines v0.5.0 made.
+static void testBreaksAsBefore() {
+  struct Case { std::string in; int lines; };
+  const Case FIXED[] = {
+    { std::string(20, 'a') + " " + std::string(9, 'b') + " ccc", 2 },    // a space at column 30 is a break
+    { std::string(20, 'a') + " " + std::string(9, 'b'), 1 },             // exactly COLS chars: one line
+    { std::string(25, 'a') + std::string(11, ' ') + "bbbbb", 2 },        // every space after a break is skipped
+    { std::string(17, 'a') + " bbbbb " + std::string(10, 'c'), 2 },      // the last space past column 15 wins
+    { std::string(31, 'a'), 2 }, { std::string(61, 'a'), 3 }, { "  lead", 1 },
+  };
+  for (const Case& c : FIXED) {
+    Line a[WRAP_LINES_MAX + 1], b[WRAP_LINES_MAX + 1];
+    int na = oldWrap(c.in.c_str(), a, 11, 7), nb = wrapChecked(c.in, b, WRAP_LINES_MAX);
+    CHECK(na == c.lines && nb == na);
+    for (int i = 0; i < na && i < nb; i++) CHECK(strcmp(a[i].text, b[i].text) == 0);
+  }
+  for (int t = 0; t < 30000; t++) {
+    std::string in;
+    int bytes = 1 + rnd() % WRAP_SRC_MAX;
+    while ((int)in.size() < bytes) {
+      int r = rnd() % 10;
+      if (r < 2) in += std::string(1 + rnd() % 3, ' ');
+      else in += std::string(1 + rnd() % (r < 9 ? 12 : 40), (char)('a' + rnd() % 26));
+    }
+    in.resize(bytes);
+    Line a[12], b[WRAP_LINES_MAX + 1];
+    int na = oldWrap(in.c_str(), a, 11, 7), nb = wrapChecked(in, b, WRAP_LINES_MAX);
+    bool same = na == nb;
+    for (int i = 0; same && i < na; i++) same = strcmp(a[i].text, b[i].text) == 0;
+    CHECK(same);
+  }
+}
+
 int main() {
+  if (const char* seed = getenv("SEED")) {   // another seed for a deeper run: SEED=123 ./test/host/run.sh
+    rng = (uint32_t)strtoul(seed, NULL, 0);
+    if (!rng) rng = 1;
+  }
+  printf("  seed 0x%08x\n", rng);
   testEveryScalar();
   testDecoderAgainstReference();
   testMalformed();
@@ -752,6 +810,7 @@ int main() {
   testBounds();
   testUnmappedAsBefore();
   testWrap();
+  testBreaksAsBefore();
   testSourceLimit();
   if (failures) {
     printf("%d of %ld check(s) failed\n", failures, checks);
