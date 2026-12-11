@@ -103,12 +103,17 @@ struct Range { uint32_t lo, hi; };
 // Shown as nothing: combining marks (so "e" + U+0301 shows as "e", like é), the soft hyphen, joiners and other
 // invisible format characters (direction marks, invisible operators, the byte order mark), variation selectors, emoji
 // skin tones and tags. An emoji with them stays one '?'.
-// Embeddings, overrides and isolates (U+202A..U+202E, U+2066..U+2069) are not here: other screens show the text
-// reordered by them, so they stay visible as '?'.
+// Not here, so they stay visible as '?':
+//  - overlays (combining class 1: strokes, slashes, rings drawn through the char, U+0334..U+0338, U+1ABE,
+//    U+20D2..U+20D3, U+20D8..U+20DA, U+20E5..U+20E6, U+20EA..U+20EB) and the enclosing circle backslash (U+20E0):
+//    they change what the char means ("=" + U+0338 is ≠, a struck-through price); other frames are decoration;
+//  - embeddings, overrides and isolates (U+202A..U+202E, U+2066..U+2069): other screens show the text reordered.
 static const Range NOTHING[] = {
-  { 0x00AD, 0x00AD }, { 0x0300, 0x036F }, { 0x061C, 0x061C }, { 0x1AB0, 0x1AFF }, { 0x1DC0, 0x1DFF },
-  { 0x200C, 0x200F }, { 0x2060, 0x2064 }, { 0x206A, 0x206F }, { 0x20D0, 0x20FF }, { 0xFE00, 0xFE0F },
-  { 0xFE20, 0xFE2F }, { 0xFEFF, 0xFEFF }, { 0x1F3FB, 0x1F3FF }, { 0xE0000, 0xE007F }, { 0xE0100, 0xE01EF },
+  { 0x00AD, 0x00AD }, { 0x0300, 0x0333 }, { 0x0339, 0x036F }, { 0x061C, 0x061C }, { 0x1AB0, 0x1ABD },
+  { 0x1ABF, 0x1AFF }, { 0x1DC0, 0x1DFF }, { 0x200C, 0x200F }, { 0x2060, 0x2064 }, { 0x206A, 0x206F },
+  { 0x20D0, 0x20D1 }, { 0x20D4, 0x20D7 }, { 0x20DB, 0x20DF }, { 0x20E1, 0x20E4 }, { 0x20E7, 0x20E9 },
+  { 0x20EC, 0x20FF }, { 0xFE00, 0xFE0F }, { 0xFE20, 0xFE2F }, { 0xFEFF, 0xFEFF }, { 0x1F3FB, 0x1F3FF },
+  { 0xE0000, 0xE007F }, { 0xE0100, 0xE01EF },
 };
 
 // Shown as one space: the other space separators (NBSP is in LATIN), the zero-width space (a word break, so it

@@ -447,6 +447,10 @@ static void testRangeEdges() {
     { 0x1F1E5, "?" }, { 0x1F1E6, "A" }, { 0x1F1FF, "Z" }, { 0x1F200, "?" },
     // shown as nothing
     { 0x00AC, "?" }, { 0x00AD, "" }, { 0x00AE, "(R)" }, { 0x02FF, "?" }, { 0x0300, "" }, { 0x036F, "" },
+    { 0x0333, "" }, { 0x0334, "?" }, { 0x0338, "?" }, { 0x0339, "" }, { 0x1ABD, "" }, { 0x1ABE, "?" },
+    { 0x1ABF, "" }, { 0x20D1, "" }, { 0x20D2, "?" }, { 0x20D3, "?" }, { 0x20D4, "" }, { 0x20D7, "" }, { 0x20D8, "?" },
+    { 0x20DA, "?" }, { 0x20DB, "" }, { 0x20DF, "" }, { 0x20E0, "?" }, { 0x20E1, "" }, { 0x20E4, "" }, { 0x20E5, "?" },
+    { 0x20E6, "?" }, { 0x20E7, "" }, { 0x20E9, "" }, { 0x20EA, "?" }, { 0x20EB, "?" }, { 0x20EC, "" },
     { 0x0370, "?" }, { 0x061B, "?" }, { 0x061C, "" }, { 0x061D, "?" }, { 0x1AAF, "?" }, { 0x1AB0, "" },
     { 0x1AFF, "" }, { 0x1B00, "?" }, { 0x1DBF, "?" }, { 0x1DC0, "" }, { 0x200C, "" }, { 0x200F, "" },
     { 0x2010, "-" }, { 0x2060, "" }, { 0x2064, "" }, { 0x2065, "?" }, { 0x2069, "?" }, { 0x206A, "" },
@@ -478,6 +482,13 @@ static void testInvisibleAndControls() {
     { "a b c　d", "a b c d" },
     { "a b", "a b" },
     { "é̂", "e" },                       // marks on a letter
+    // overlays change what a char means, so they stay visible ('?'): decomposed ≠ ≰ ↛, struck-through text, a
+    // prohibition sign; decorative frames don't (a circle, a keycap)
+    { "a ≠ b, x ≰ y", "a =? b, x <=? y" },
+    { "A ↛ B, C ⇏ D", "A ->? B, C =>? D" },
+    { "$̶1̶0̶", "$?1?0?" },
+    { "P⃠ a⃒ b⃥ c⃫ d̴ e᪾ f⃘", "P? a? b? c? d? e? f?" },
+    { "a⃝ 1⃣", "a 1" },
     { "\U0001F44D\U0001F3FD", "?" },                // emoji + skin tone: one '?'
     { "❤️", "?" },                        // emoji + variation selector
     { "1️⃣", "1" },                       // keycap 1
