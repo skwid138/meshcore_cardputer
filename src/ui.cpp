@@ -104,11 +104,10 @@ void drawRow(int row, bool sel, const char* left, const char* right, uint16_t co
   int y = BODY_Y + row * ROW_H;
   if (sel) canvas.fillRect(0, y, SCR_W, ROW_H, color);
   canvas.setTextColor(sel ? C_BG : color);
-  int right_len = right ? strlen(right) : 0;
-  char l[COLS + 1];
-  toAscii(l, left, COLS - (right_len ? right_len + 1 : 0));
+  char l[COLS + 1], r[COLS + 1];
+  rowText(l, r, left, right);   // names show on the right too (Settings, contact details)
   canvas.drawString(l, 0, y);
-  if (right_len) canvas.drawString(right, SCR_W - right_len * 8, y);
+  if (r[0]) canvas.drawString(r, SCR_W - (int)strlen(r) * 8, y);
 }
 
 void listMove(int& sel, int& top, int count, const Key& k) {
@@ -174,16 +173,6 @@ void fmtAge(char* dest, uint32_t ts) {
   else if (secs < 3600) sprintf(dest, "%um", (unsigned)(secs / 60));
   else if (secs < 86400) sprintf(dest, "%uh", (unsigned)(secs / 3600));
   else sprintf(dest, "%ud", (unsigned)(secs / 86400));
-}
-
-// The 8x16 font is ASCII only: show each UTF-8 sequence (emoji etc.) as a single '?'.
-void toAscii(char* dest, const char* src, int max_len) {
-  int n = 0;
-  for (const uint8_t* p = (const uint8_t*)src; *p && n < max_len; p++) {
-    if (*p < 0x80) dest[n++] = (*p < ' ') ? ' ' : *p;
-    else if ((*p & 0xC0) == 0xC0) dest[n++] = '?';   // lead byte; continuation bytes are skipped
-  }
-  dest[n] = 0;
 }
 
 // ---------------------------------------------------------------- input
