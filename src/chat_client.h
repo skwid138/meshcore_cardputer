@@ -143,9 +143,12 @@ public:
   void setAddMode(int mode, bool overwrite);
   bool overwrite() { return node().autoadd_config & 0x01; }   // AUTO_ADD_OVERWRITE_OLDEST
 
+  // Sends, and discovery, tests and traces below: without a radio (radio_status) each is refused at once (false),
+  // with nothing logged or queued.
   bool sendAdvert(bool flood);
   bool sendChannel(int channel_idx, const char* text);
-  void sendDM(ContactInfo& to, const char* text);
+  bool sendDM(ContactInfo& to, const char* text);
+  bool shareContact(ContactInfo& c);   // false also when no advert of it is stored
 
   int  joinChannel(const char* name, const uint8_t* secret, int secret_len);   // index, or -1 if full
   void leaveChannel(int idx);
@@ -158,7 +161,7 @@ public:
 
   bool repeaterSnr(const uint8_t* pub_key, int8_t& snr4, uint32_t& at);   // last direct SNR, if heard this boot
 
-  void startDiscovery();
+  bool startDiscovery();
   bool discovering() { return disc_tag && (int32_t)(millis() - disc_until) < 0; }
   bool discoveryRan() { return disc_tag != 0; }
   int  discoverSecsLeft() { return discovering() ? (int32_t)(disc_until - millis()) / 1000 + 1 : 0; }

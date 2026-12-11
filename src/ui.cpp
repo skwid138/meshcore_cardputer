@@ -369,7 +369,8 @@ bool uiLoop() {
     else if (t - g0_down >= 1000 && !g0_hint) { g0_hint = true; toast("Keep holding to power off"); }
   }
   if (g0_down && M5Cardputer.BtnA.wasReleased()) {
-    if (!g0_hint && prefs.onboarded) toast(client.sendAdvert(true) ? "Advert sent (flood)" : "Advert failed");
+    if (!g0_hint && prefs.onboarded)
+      toast(!radio_ok ? NO_RADIO_SEND : client.sendAdvert(true) ? "Advert sent (flood)" : "Advert failed");
     else if (g0_hint) toast("Power off cancelled");
     g0_down = 0;
   }

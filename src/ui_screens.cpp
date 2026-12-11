@@ -154,7 +154,7 @@ static void keyEditEnter() {
       prefs.region = REGION_CUSTOM;
       prefsSave();
       client.applyRadio();
-      toast("Radio retuned");
+      toast(radio_ok ? "Radio retuned" : NO_RADIO_SAVED);
       break;
     }
 
@@ -232,7 +232,7 @@ static void keyRegion(const Key& k) {
       prefsSave();
       client.saveNode();
       client.applyRadio();
-      toast("Radio retuned");
+      toast(radio_ok ? "Radio retuned" : NO_RADIO_SAVED);
       go(S_SETTINGS);
       sel = 1;
     } else {
@@ -277,7 +277,7 @@ static void drawConfirm() {
   drawRow(3, false, s);
   snprintf(s, sizeof(s), "UTC%+d", prefs.tz_hours);
   drawRow(4, false, "Time zone", s);
-  drawRow(5, false, "ENT: go on air, say hello");
+  drawRow(5, false, radio_ok ? "ENT: go on air, say hello" : "ENT: save (radio unavailable)");
   drawHints("ENT start   ` back");
 }
 
@@ -288,8 +288,12 @@ static void keyConfirm(const Key& k) {
     client.saveNode();
     client.applyRadio();
     bluetoothApply();
-    client.sendAdvert(true);
-    toast("On air! Advert sent");
+    if (radio_ok) {
+      client.sendAdvert(true);
+      toast("On air! Advert sent");
+    } else {
+      toast(NO_RADIO_SEND);   // the region and settings are saved; the first advert waits for a boot with the Cap
+    }
     openChannel(0, S_INBOX);
   } else if (k.code == K_BACK) {
     go(S_TZ);
@@ -499,7 +503,7 @@ static void drawChat() {
   markConvRead();
   drawStatus(title);
   if (picking) { drawQuickPick(); return; }
-  int compose = inputRows(input, 3);   // compose line grows up to 3 rows, history gets the rest
+  int compose = radio_ok ? inputRows(input, 3) : 1;   // compose line grows up to 3 rows, history gets the rest
   const int visible = BODY_ROWS - compose;
   int n = buildChatLines(visible + chat_scroll);
   if (chat_scroll > n - visible) chat_scroll = max(0, n - visible);
@@ -508,6 +512,11 @@ static void drawChat() {
     if (idx < n) drawRow(r, false, lines[idx].text, NULL, lines[idx].color);
   }
   if (n == 0) drawRow(1, false, "No messages yet.", NULL, C_DIM);
+  if (!radio_ok) {   // read only: nothing to compose, so nothing is kept to send later
+    drawRow(visible, false, "Radio unavailable: read only", NULL, C_ALERT);
+    drawHints(";. scroll  ` back");
+    return;
+  }
   drawInput(visible, input, compose);
   const char* ent = input[0] ? "ENT send " : "ENT quick";
   char hint[COLS + 1];
@@ -565,6 +574,13 @@ static void keyQuickPick(const Key& k, int max_len) {
 }
 
 static void keyChat(const Key& k) {
+  if (!radio_ok) {   // read only (screenKey gives arrows without Fn here)
+    if (k.code == K_UP) chat_scroll++;
+    else if (k.code == K_DOWN && chat_scroll > 0) chat_scroll--;
+    else if (k.code == K_BACK) go(chat_back);
+    else if (k.code == K_ENTER || k.code == K_CHAR || k.code == K_DEL) toast("Radio unavailable: read only");
+    return;
+  }
   bool is_channel = cur_conv[0] == CONV_CHANNEL;
   int max_len = chatMaxLen();
   if (picking) { keyQuickPick(k, max_len); return; }
@@ -768,8 +784,7 @@ static void keyContacts(const Key& k, bool repeaters) {
       filter[0] = 0;
     }
   } else if (k.code == K_CHAR && (k.ch == 'd' || k.ch == 'D')) {
-    client.startDiscovery();
-    toast("Asking nearby repeaters");
+    toast(client.startDiscovery() ? "Asking nearby repeaters" : NO_RADIO_SEND);
   } else if (k.code == K_CHAR && (k.ch == 'm' || k.ch == 'M')) {
     go(S_RADAR);
     return;
@@ -875,7 +890,8 @@ static void keyContact(const Key& k) {
     client.saveContacts();
     toast("Path reset: next msg floods");
   } else if (ch == 'S') {
-    toast(the_mesh.shareContactZeroHop(*c) ? "Shared (zero-hop advert)" : "No advert stored yet");
+    if (!radio_ok) toast(NO_RADIO_SEND);
+    else toast(client.shareContact(*c) ? "Shared (zero-hop advert)" : "No advert stored yet");
   } else if (ch == 'X') {
     if (!armed) { armed = true; return; }
     client.deleteContact(*c);
@@ -1057,6 +1073,7 @@ static void drawRadio() {
 }
 
 static void keyRadio(const Key& k) {
+  if (!radio_ok) return;   // nothing to do here (the screen says why)
   if (k.code == K_ENTER) toast(client.sendAdvert(true) ? "Advert sent (flood)" : "Advert failed");
   else if (k.code == K_CHAR && (k.ch == 'z' || k.ch == 'Z'))
     toast(client.sendAdvert(false) ? "Advert sent (zero-hop)" : "Advert failed");
@@ -1446,6 +1463,7 @@ static void keyTest(const Key& k) {
     rssi_count = 0;
     return;
   }
+  if (!radio_ok) return;   // "No radio." on every page: no tests, no logger
   if (test_page == TP_PACKETS) {
     int n = min(client.pktTotal(), (uint32_t)PKT_LOG_SIZE);
     listMove(sel, top, n, k);
@@ -1713,7 +1731,7 @@ void screenDraw() {
 }
 
 void screenKey(const Key& k) {
-  bool typing = screen == S_CHAT || screen == S_EDIT;
+  bool typing = (screen == S_CHAT && radio_ok) || screen == S_EDIT;   // an offline chat has no compose line
 
   // tab switching: Tab cycles, digits jump (Fn+digit in a chat). Not while onboarding or editing a field.
   if (prefs.onboarded && screen != S_EDIT) {
