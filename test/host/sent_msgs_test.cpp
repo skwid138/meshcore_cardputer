@@ -167,6 +167,20 @@ static void testSameSecond() {
   CHECK(ackRecv(st, e->ack));
   CHECK(msgs[6].status == ST_SENDING && msgs[7].status == ST_SENDING);   // neither: both are retried, as unanswered
   CHECK(!ackRecv(st, e->ack));   // nor by a later copy
+  // one ACK value for two different messages (another second, or another text) can only be a hash collision, and
+  // is treated the same way: whose it is can't be told
+  Msg* f = keyboardDM(st, 0, 1800000080, "first of two");
+  Msg* g = msgAdd();
+  *g = *f;
+  g->sender_ts = 1800000081;
+  expectAck(st, *g);
+  CHECK(ackRecv(st, f->ack) && f->status == ST_SENDING && g->status == ST_SENDING);
+  Msg* x = keyboardDM(st, 0, 1800000090, "one text");
+  Msg* y = msgAdd();
+  *y = *x;
+  snprintf(y->text, sizeof(y->text), "another text");
+  expectAck(st, *y);
+  CHECK(ackRecv(st, x->ack) && x->status == ST_SENDING && y->status == ST_SENDING);
 }
 
 static void testOneEntryPerAck() {
@@ -309,22 +323,33 @@ static void testEchoQueued() {
   echoTx(st, h[6]);
   echoRx(st, h[6]);
   CHECK(msgs[7].attempt == 0 && msgs[8].attempt == 1);
-  // a channel packet of ours that isn't logged is another packet in the queue
-  keyboardChan(st, 1, 1800000006, "I");
+  // a channel packet of ours that isn't logged is another packet in the queue, even with nothing else queued: a
+  // message that never went out, then such a packet, then that message again
+  Msg* k = keyboardChan(st, 1, 1800000008, "K");
+  echoIdle(st);   // K was dropped
+  echoArm(st, NULL);
+  echoArm(st, k);
+  CHECK(st.echo == ECHO_OFF);
+  echoTx(st, h[1]);   // the unlogged packet
+  echoTx(st, h[2]);   // K
+  echoRx(st, h[1]);
+  echoRx(st, h[2]);
+  CHECK(k->attempt == 0);
+  Msg* i = keyboardChan(st, 1, 1800000006, "I");   // and one queued after a message
   echoArm(st, NULL);
   CHECK(st.echo == ECHO_OFF);
   echoTx(st, h[7]);
   echoTx(st, h[8]);
   echoRx(st, h[7]);
-  CHECK(msgs[9].attempt == 0);
+  CHECK(i->attempt == 0);
   // while counting, an unlogged packet or an empty queue changes nothing
-  keyboardChan(st, 1, 1800000007, "J");
+  Msg* j = keyboardChan(st, 1, 1800000007, "J");
   echoTx(st, h[9]);
   echoArm(st, NULL);
   echoTx(st, h[0]);
   echoIdle(st);
   echoRx(st, h[9]);
-  CHECK(msgs[10].attempt == 1 && st.echo == ECHO_COUNT);
+  CHECK(j->attempt == 1 && st.echo == ECHO_COUNT);
 }
 
 // A record read back from flash is not trusted to end its text: hashing it stays inside it
