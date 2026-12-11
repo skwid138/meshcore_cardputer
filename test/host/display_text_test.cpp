@@ -33,15 +33,23 @@ static void oldToAscii(char* dest, const char* src, int max_len) {
   dest[n] = 0;
 }
 
-// toAscii() into a buffer of exactly max_len + 1 bytes followed by canaries; checks that nothing is written past the
-// buffer and that src is left as it was.
+// src in a heap block of exactly its size, so the sanitizer sees any read past the terminator.
+static char* exactCopy(const std::string& s) {
+  char* h = (char*)malloc(s.size() + 1);
+  memcpy(h, s.c_str(), s.size() + 1);
+  return h;
+}
+
+// toAscii() from an exact-size copy of src into a buffer of exactly max_len + 1 bytes followed by canaries; checks
+// that nothing is written past the buffer and that src is left as it was.
 static std::string conv(const std::string& src, int max_len) {
   const int cap = max_len > 0 ? max_len + 1 : 1;
   std::vector<char> d(cap + 8, '#');
-  std::string before = src;
-  toAscii(d.data(), src.c_str(), max_len);
+  char* h = exactCopy(src);
+  toAscii(d.data(), h, max_len);
   for (size_t i = cap; i < d.size(); i++) CHECK(d[i] == '#');
-  CHECK(src == before);
+  CHECK(memcmp(h, src.c_str(), src.size() + 1) == 0);
+  free(h);
   return std::string(d.data());
 }
 static std::string conv(const std::string& src) { return conv(src, 1000); }
@@ -237,13 +245,21 @@ static void testMalformed() {
     { "Zo\xC3", "Zo?" },                          // a name cut by snprintf after a lead byte
     { "\xE2\x80\x99", "'" },                      // and the whole sequence: U+2019
   );
-  // nothing past the terminator is read: lead bytes at the very end of a heap block (the sanitizer would see it)
-  for (int len = 1; len <= 4; len++) {
-    char* h = (char*)malloc(len + 1);
-    memset(h, 0xF0, len);
-    h[len] = 0;
-    CHECK(conv(h).size() == (size_t)len);   // each F0 is a piece of its own: an F0 is no continuation byte
-    free(h);
+  // nothing past the terminator is read: text ending in every cut-off start of a sequence, straight from heap
+  // blocks of exactly its size (the sanitizer sees an over-read)
+  static const char* CUT[] = { "\xC3", "\xE2", "\xE2\x80", "\xF0", "\xF0\x9F", "\xF0\x9F\x91", "\xF4\x8F\xBF",
+                               "\xF0\xF0\xF0\xF0" };
+  for (const char* cut : CUT) {
+    for (int ascii = 0; ascii <= 2; ascii++) {
+      std::string in = std::string(ascii, 'a') + cut;
+      char* h = exactCopy(in);
+      char d[16];
+      toAscii(d, h, 15);
+      CHECK(strspn(d, "a") == (size_t)ascii && strlen(d) > (size_t)ascii);
+      Line l[2];
+      CHECK(wrapText(h, l, 1, 0) == 1);
+      free(h);
+    }
   }
 }
 
@@ -573,12 +589,14 @@ static void testUnmappedAsBefore() {
 
 // ---------------------------------------------------------------- chat wrapping (the real wrapText)
 
-static int wrapChecked(const std::string& src, Line out[], int max) {   // canary line after max, src unchanged
-  std::string before = src;
+// wrapText() from an exact-size copy of src: a canary line after max, src unchanged.
+static int wrapChecked(const std::string& src, Line out[], int max) {
+  char* h = exactCopy(src);
   memset(&out[max], '#', sizeof(Line));
-  int n = wrapText(src.c_str(), out, max, 7);
+  int n = wrapText(h, out, max, 7);
   for (size_t i = 0; i < sizeof(Line); i++) CHECK(((char*)&out[max])[i] == '#');
-  CHECK(src == before);
+  CHECK(memcmp(h, src.c_str(), src.size() + 1) == 0);
+  free(h);
   CHECK(n >= 0 && n <= max);
   for (int i = 0; i < n; i++) CHECK(strlen(out[i].text) <= COLS && out[i].color == 7);
   return n;
