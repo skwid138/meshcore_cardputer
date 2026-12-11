@@ -410,7 +410,7 @@ static int buildChatLines(int need) {
       snprintf(sender, sizeof(sender), "%s", c ? c->name : "?");
     }
 
-    Line msg_lines[12];
+    Line msg_lines[1 + WRAP_LINES_MAX];   // header + the most a whole message takes
     char hdr[48], t[8];
     fmtTime(t, m->ts);
     static const char* STATUS[] = { "", " [..]", "", " [ok]", " [x]" };
@@ -422,7 +422,7 @@ static int buildChatLines(int need) {
     }
     snprintf(hdr, sizeof(hdr), "%s %s%s", t, sender, st);
     int k = wrapText(hdr, msg_lines, 1, m->status == ST_FAILED ? C_ALERT : C_DIM);
-    k += wrapText(body, &msg_lines[k], 11, C_FG);
+    k += wrapText(body, &msg_lines[k], WRAP_LINES_MAX, C_FG);
     while (k > 0 && n < MAX_LINES) lines[n++] = msg_lines[--k];
   }
   return n;
