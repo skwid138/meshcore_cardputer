@@ -207,6 +207,19 @@ static void testAckTableFull() {
   for (int i = 2; i < msg_count; i++) CHECK(msgs[i].status == ST_SENDING);
 }
 
+// The ACK value two contacts may send back is caught only while both entries are kept. Once one is overwritten, the
+// other takes that ACK, whichever contact sent it: a documented limit, pinned here so that a fix shows.
+static void testAmbiguityNeedsBothEntries() {
+  resetLog();
+  SentState st = {};
+  Msg* e = keyboardDM(st, 0, 1800000070, "same to both");
+  Msg* f = keyboardDM(st, 1, 1800000070, "same to both");
+  CHECK(e->ack == f->ack);
+  for (int i = 0; i < MAX_SENT_ACKS - 1; i++) keyboardDM(st, 2, 1800000100 + i, "later");   // e's entry overwritten
+  CHECK(ackRecv(st, e->ack));   // contact 0 may have sent it, but only f's entry is left
+  CHECK(e->status == ST_SENDING && f->status == ST_ACKED);
+}
+
 static void testEvictedRecord() {
   resetLog();
   SentState st = {};
@@ -1295,6 +1308,7 @@ int main() {
   testSameSecond();
   testOneEntryPerAck();
   testAckTableFull();
+  testAmbiguityNeedsBothEntries();
   testEvictedRecord();
   testEchoes();
   testEchoSameMessage();
