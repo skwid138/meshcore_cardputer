@@ -50,34 +50,10 @@ void quickSave();             // packs, then saves
 bool contactsLoad(BaseChatMesh& mesh);
 bool channelsLoad(BaseChatMesh& mesh);
 
-// ---- message log (one list for all conversations; when full, the busiest conversation loses its oldest) ----
+// ---- message log (msg_log.h) ----
 
-#define MSG_LOG_SIZE  96
-#define CONV_ID_LEN   7       // [0] = CONV_*, [1..6] = contact pubkey prefix / channel secret prefix
-enum { CONV_CHANNEL = 1, CONV_DM = 2 };
-enum { ST_RECV = 0, ST_SENDING, ST_SENT, ST_ACKED, ST_FAILED };
-
-struct Msg {
-  uint32_t ts;          // our clock, for display
-  uint32_t sender_ts;   // timestamp in the packet (kept across DM retries)
-  uint32_t ack;         // expected ACK crc (outgoing DM)
-  uint32_t deadline;    // millis() when the current DM attempt times out
-  uint8_t  conv[CONV_ID_LEN];
-  uint8_t  out;         // 1 = sent by us
-  uint8_t  status;      // ST_*
-  uint8_t  attempt;      // outgoing DM: retry number. Outgoing channel msg: repeaters heard re-sending it
-  uint8_t  unread;
-  char     text[MAX_TEXT_LEN + 1];   // channel msgs keep MeshCore's "sender: text" form
-};
-
-extern uint32_t msg_seq;    // bumps on any message change (UI redraws)
-extern uint32_t msg_added;  // bumps on every new message (UI notifies)
-int  msgCount();
-Msg* msgAt(int i);          // 0 = oldest
-Msg* msgAdd();              // evicts when full
-void msgsDeleteConv(const uint8_t conv[]);
-void msgsChanged();         // schedule a lazy save
-void msgsLoad();
+#include "msg_log.h"
+static_assert(MSG_TEXT_LEN == MAX_TEXT_LEN, "a log record holds the longest text MeshCore sends");
 
 void storeLoop();           // performs lazy saves
 void storeFlush();          // saves anything pending now (before power off)

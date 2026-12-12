@@ -368,9 +368,15 @@ bool uiLoop() {
   }
 
   if (msg_added != seen_added) {
+    // the newest received message among those added since the last look: one sent from the phone app can follow it
+    // in the same loop (the engine handles radio, then the app)
+    uint32_t added = msg_added - seen_added;
     seen_added = msg_added;
-    Msg* m = msgAt(msgCount() - 1);
-    if (!m->out) {
+    Msg* m = NULL;
+    for (int i = msgCount() - 1; i >= 0 && (uint32_t)(msgCount() - i) <= added && !m; i--) {
+      if (!msgAt(i)->out) m = msgAt(i);
+    }
+    if (m) {
       if (prefs.beep) M5Cardputer.Speaker.tone(2800, 60);
       if (!screenShowsConv(m->conv)) {
         char name[32];
