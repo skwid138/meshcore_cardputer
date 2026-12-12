@@ -49,7 +49,9 @@ static bool sameMessage(const SentAck& a, const SentAck& b) {
 // every record of its message: the same message logged twice (typed here and sent by the app in the same second)
 // went on air as the same packet, so the ACK is for both. An ACK doesn't say who sent it, and its value doesn't
 // depend on the recipient: the same text sent to two contacts in the same second expects the same ACK from both.
-// Such an ACK marks neither, and both entries are dropped, so no later copy of it can mark the wrong one.
+// Such an ACK marks neither, and both entries are dropped, so no later copy of it can mark the wrong one. That is
+// seen only while both entries are kept: once one is overwritten (MAX_SENT_ACKS newer attempts), the other takes the
+// ACK, whoever sent it. An ACK is a 32-bit value heard on air: another node's ACK with the same value marks ours too.
 bool ackRecv(SentState& st, uint32_t ack) {
   if (ack == 0) return false;   // 0 marks a free entry
   int first = -1;

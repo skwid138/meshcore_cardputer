@@ -331,8 +331,8 @@ void ChatClient::sendDMAttempt(Msg& m, ContactInfo& to) {
   msgsChanged();
 }
 
-// The engine accepted a text message from the phone app and has sent it (AppSendTap): log it as sent by the app. It
-// is never retried from here (not ST_SENDING): the app retries, and a retry updates the same record.
+// The engine accepted a text message from the phone app and queued it to send (AppSendTap): log it as sent by the
+// app. It is never retried from here (not ST_SENDING): the app retries, and a retry updates the same record.
 void ChatClient::onAppSend(const AppSend& s) {
   uint8_t conv[CONV_ID_LEN] = {};
   if (!s.dm) {

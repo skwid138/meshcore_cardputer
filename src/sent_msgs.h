@@ -10,8 +10,9 @@
 #define ECHO_HASH_LEN  8    // MeshCore's MAX_HASH_SIZE: a packet hash, the same at every hop
 
 // A message is known by its conversation, sender timestamp and text: one second can carry several messages. The text
-// is kept as a hash, so two texts with the same hash, conversation and second can't be told apart: an ACK then marks
-// both (accepted: about 2^-32 per such pair).
+// is kept as a 32-bit hash, so two different texts with the same hash, conversation and second can't be told apart:
+// an ACK of either marks both delivered (a typed one is then no longer retried), and repeats of either count on the
+// newer one. Accepted: about 2^-32 per such pair (logAppSend still compares the app's texts in full).
 struct SentAck { uint32_t ack, sender_ts, text_hash; uint8_t conv[CONV_ID_LEN]; };
 enum { ECHO_OFF, ECHO_WAIT_TX, ECHO_COUNT };
 
@@ -41,9 +42,11 @@ void echoIdle(SentState& st);                    // the engine has nothing queue
 // MeshCore's companion engine sends a text message for the app and tells only the app: MyMesh::handleCmdFrame has
 // no listener callback for it. So the engine's link to the app is watched instead (AppSendTap): a plain text send
 // command from the app, then the engine's reply to that command. Only a reply accepting it logs the message, and
-// whether the reply reaches the app makes no difference (the engine has sent the message either way).
-// Accepted is not delivered: an app DM shows "[ok]" only once its ACK is heard, like ours. The engine transmits it
-// and the app owns its retries, so it is logged as sent, never ST_SENDING (checkDMRetries would send it again).
+// whether the reply reaches the app makes no difference (the engine has queued the message either way).
+// Accepted is neither transmitted nor delivered: the engine queues one packet per accepted command, the radio sends
+// it at most once (not at all if the send queue drops it), and an app DM shows "[ok]" only once an ACK it expects is
+// heard, like ours. The app owns its retries (each one a new command, packet and expected ACK), so it is logged as
+// sent, never ST_SENDING (checkDMRetries would send it again).
 
 // The engine's frames: examples/companion_radio/MyMesh.cpp at the pinned MeshCore (companion protocol v14;
 // chat_client.cpp stops the build if the version changes, so these get checked again)

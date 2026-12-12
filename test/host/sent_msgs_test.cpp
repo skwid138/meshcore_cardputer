@@ -149,7 +149,7 @@ static void testSameSecond() {
   CHECK(msgs[0].status == ST_ACKED && msgs[1].status == ST_SENDING);
   CHECK(ackRecv(st, b->ack));
   CHECK(msgs[1].status == ST_ACKED);
-  // the same text twice in one second is one packet on air: its ACK is for both
+  // the same text twice in one second is the same packet, queued twice: the recipient's ACK value is the same for both
   Msg* c = keyboardDM(st, 0, 1800000001, "ok");
   keyboardDM(st, 0, 1800000001, "ok");
   CHECK(ackRecv(st, c->ack));
@@ -423,7 +423,7 @@ public:
 
 // The engine
 
-struct Tx { bool dm; uint8_t attempt; uint32_t ts; int to; char text[200]; };   // what went on air
+struct Tx { bool dm; uint8_t attempt; uint32_t ts; int to; char text[200]; };   // a packet the engine queued to send
 
 class FakeEngine {
 public:
@@ -434,7 +434,7 @@ public:
   int nkeys = 0;
   char node_name[32];
   uint8_t secrets[8][16];
-  Tx tx[128];   // a ring; ntx counts every transmission
+  Tx tx[128];   // a ring; ntx counts every packet queued (the radio sends each at most once)
   int ntx = 0;
   bool replies = true;   // false: reads a command and writes nothing (to test a command left without a reply)
   uint32_t rtc = 1800000000;
@@ -685,7 +685,7 @@ static void testDmRejected() {
 
 static void testReplyNotDelivered() {
   World* w = new World();
-  // Bluetooth refuses the reply (disconnected, or its send queue full): the engine has sent the message all the same
+  // Bluetooth refuses the reply (disconnected, or its send queue full): the engine has queued the message all the same
   w->app.accept_writes = false;
   w->app.connected = false;
   w->dm(APP_TXT_PLAIN, 0, 1800000000, 0, "reply lost");
@@ -997,8 +997,8 @@ static void testDmRetries() {
     w->dm(APP_TXT_PLAIN, (uint8_t)a, 1800000000, 1, "are you there?");
     acks[a] = w->lastAck();
   }
-  CHECK(w->engine.ntx == 8);   // each sent once, by the engine
-  CHECK(msg_count == 1);
+  CHECK(w->engine.ntx == 8);   // eight commands, eight packets queued by the engine (none by the tap)...
+  CHECK(msg_count == 1);         // ...one message, so one record
   CHECK(msgs[0].attempt == 7 && msgs[0].ack == acks[7] && msgs[0].status == ST_SENT);
   CHECK(acks[4] == acks[0] && acks[1] != acks[0]);   // MeshCore's ACK covers attempt & 3
   int entries = 0;
@@ -1060,7 +1060,8 @@ static void testKeyboardAndAppSameSecond() {
   CHECK(msgs[0].status == ST_ACKED && msgs[1].status == ST_SENT);
   CHECK(ackRecv(w->st, app_ack));
   CHECK(msgs[1].status == ST_ACKED);
-  // the same text typed and sent from the app in one second: one packet on air, so one ACK for both
+  // the same text typed and sent from the app in one second: the same packet, queued twice; the recipient's ACK
+  // value is the same for both, so it marks both
   keyboardDM(w->st, 0, 1800000010, "same");
   w->dm(APP_TXT_PLAIN, 0, 1800000010, 0, "same");
   CHECK(msg_count == 4 && msgs[3].out == OUT_APP);   // the app's is not merged into the keyboard's record
@@ -1280,7 +1281,7 @@ static void testNoExtraTransmissions() {
     w->engine.loop();
     w->engine.loop();
   }
-  // the engine transmits once per command it reads: the tap neither repeats nor makes up a command
+  // the engine queues one packet per command it accepts: the tap neither repeats nor makes up a command
   CHECK(w->engine.ntx == commands_sent);
   CHECK(w->app.out_n == commands_sent);    // and one reply each
   CHECK(msg_count == 6);
