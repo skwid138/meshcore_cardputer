@@ -277,7 +277,7 @@ void ChatClient::onChannelMessageRecv(mesh::Packet* pkt, ChannelDetails& channel
 
 void ChatClient::onACKRecv(uint32_t ack_crc) {
   if (Serial) Serial.printf("ack %08x\n", (unsigned)ack_crc);
-  ackRecv(sent, ack_crc);   // ours (typed here or sent by the app) or not
+  ackRecv(sent, ack_crc, millis());   // ours (typed here or sent by the app) or not
 }
 
 // ---- send ----
@@ -326,7 +326,7 @@ void ChatClient::sendDMAttempt(Msg& m, ContactInfo& to) {
     m.deadline = millis() + est_timeout;
     if (Serial) Serial.printf("DM attempt %d %s, expect ack %08x, timeout %u ms\n", m.attempt,
                               rc == MSG_SEND_SENT_FLOOD ? "flood" : "direct", (unsigned)m.ack, (unsigned)est_timeout);
-    expectAck(sent, m);
+    expectAck(sent, m, millis());
   }
   msgsChanged();
 }
@@ -344,7 +344,7 @@ void ChatClient::onAppSend(const AppSend& s) {
     }
     convOfChannel(conv, ch.channel);
   }
-  Msg* m = logAppSend(sent, s, conv, node().node_name, now());
+  Msg* m = logAppSend(sent, s, conv, node().node_name, now(), millis());
   if (m && Serial) Serial.printf("app %s logged, attempt %d\n", s.dm ? "DM" : "channel msg", s.attempt);
 }
 

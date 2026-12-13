@@ -24,40 +24,52 @@ Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash) {
   return NULL;
 }
 
-// Attempts 4 and up expect the same ACKs as 0-3 (MeshCore hashes attempt & 3; the app makes up to 8): one entry each.
-void expectAck(SentState& st, const Msg& m) {
-  if (m.ack == 0) return;   // 0 marks a free entry
-  uint32_t h = msgTextHash(m);
-  for (int a = 0; a < MAX_SENT_ACKS; a++) {
-    const SentAck& sa = st.acks[a];
-    if (sa.ack == m.ack && sa.sender_ts == m.sender_ts && sa.text_hash == h &&
-        memcmp(sa.conv, m.conv, CONV_ID_LEN) == 0) return;
-  }
-  SentAck& sa = st.acks[st.ack_next];
-  st.ack_next = (st.ack_next + 1) % MAX_SENT_ACKS;
-  sa.ack = m.ack;
-  sa.sender_ts = m.sender_ts;
-  sa.text_hash = h;
-  memcpy(sa.conv, m.conv, CONV_ID_LEN);
-}
+// millis() values are compared by their signed difference, so the wrap every 49.7 days doesn't matter.
+static bool live(const SentAck& sa, uint32_t ms) { return sa.ack != 0 && (int32_t)(ms - sa.expires) < 0; }
 
 static bool sameMessage(const SentAck& a, const SentAck& b) {
   return a.sender_ts == b.sender_ts && a.text_hash == b.text_hash && memcmp(a.conv, b.conv, CONV_ID_LEN) == 0;
 }
 
-// An ACK may belong to any attempt, and over many flood hops it can arrive after a retry or after giving up. It marks
-// every record of its message: the same message logged twice (typed here and sent by the app in the same second)
-// went on air as the same packet, so the ACK is for both. An ACK doesn't say who sent it, and its value doesn't
-// depend on the recipient: the same text sent to two contacts in the same second expects the same ACK from both.
-// Such an ACK marks neither, and both entries are dropped, so no later copy of it can mark the wrong one. That is
-// seen only while both entries are kept: once one is overwritten (MAX_SENT_ACKS newer attempts), the other takes the
-// ACK, whoever sent it. An ACK is a 32-bit value heard on air: another node's ACK with the same value marks ours too.
-bool ackRecv(SentState& st, uint32_t ack) {
+// Attempts 4 and up expect the same ACKs as 0-3 (MeshCore hashes attempt & 3; the app makes up to 8): one entry each,
+// kept for the lifetime from its latest attempt. A new entry takes a free or expired one, else the oldest.
+void expectAck(SentState& st, const Msg& m, uint32_t ms) {
+  if (m.ack == 0) return;   // 0 marks a free entry
+  SentAck e = {};
+  e.ack = m.ack;
+  e.sender_ts = m.sender_ts;
+  e.text_hash = msgTextHash(m);
+  e.expires = ms + ACK_LIFETIME_MS;
+  memcpy(e.conv, m.conv, CONV_ID_LEN);
+  int slot = -1;
+  for (int a = 0; a < MAX_SENT_ACKS; a++) {
+    SentAck& sa = st.acks[a];
+    if (!live(sa, ms)) {
+      if (slot < 0 || live(st.acks[slot], ms)) slot = a;
+    } else if (sa.ack == e.ack && sameMessage(sa, e)) {
+      sa.expires = e.expires;   // the same attempt again
+      return;
+    } else if (slot < 0 || (live(st.acks[slot], ms) && (int32_t)(sa.expires - st.acks[slot].expires) < 0)) {
+      slot = a;   // the oldest so far
+    }
+  }
+  st.acks[slot] = e;
+}
+
+// An ACK may belong to any attempt, and over many flood hops it can arrive after a retry or after giving up (within
+// the lifetime). It marks every record of its message: the same message logged twice (typed here and sent by the app
+// in the same second) went on air as the same packet, so the ACK is for both. An ACK doesn't say who sent it, and its
+// value doesn't depend on the recipient: the same text sent to two contacts in the same second expects the same ACK
+// from both. Such an ACK marks neither, and both entries are dropped, so no later copy of it can mark the wrong one.
+// That is seen only while both entries are kept: once one is overwritten (MAX_SENT_ACKS newer attempts within the
+// lifetime), the other takes the ACK, whoever sent it. An ACK is a 32-bit value heard on air: another node's ACK with
+// the value of an entry still kept marks ours too (the protocol can't tell them apart).
+bool ackRecv(SentState& st, uint32_t ack, uint32_t ms) {
   if (ack == 0) return false;   // 0 marks a free entry
   int first = -1;
   bool ambiguous = false;
   for (int a = 0; a < MAX_SENT_ACKS; a++) {
-    if (st.acks[a].ack != ack) continue;
+    if (!live(st.acks[a], ms) || st.acks[a].ack != ack) continue;
     if (first < 0) first = a;
     else if (!sameMessage(st.acks[first], st.acks[a])) ambiguous = true;
   }
@@ -177,7 +189,8 @@ bool appReply(AppCmd& c, const uint8_t* frame, size_t len, AppSend& s) {
 
 // ---- the app's sends, logged
 
-Msg* logAppSend(SentState& st, const AppSend& s, const uint8_t chan_conv[], const char* node_name, uint32_t now) {
+Msg* logAppSend(SentState& st, const AppSend& s, const uint8_t chan_conv[], const char* node_name, uint32_t now,
+                uint32_t ms) {
   uint8_t conv[CONV_ID_LEN];
   char text[MSG_TEXT_LEN + 1];
   if (s.dm) {
@@ -225,7 +238,7 @@ Msg* logAppSend(SentState& st, const AppSend& s, const uint8_t chan_conv[], cons
     }
     memcpy(m->text, text, strlen(text) + 1);
   }
-  if (s.dm) expectAck(st, *m);
+  if (s.dm) expectAck(st, *m, ms);
   else echoArm(st, m);
   return m;
 }

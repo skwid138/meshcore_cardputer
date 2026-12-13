@@ -54,7 +54,10 @@ static uint32_t fakeAck(uint32_t ts, uint8_t attempt, const char* text) {
   return h ? h : 1;
 }
 
+static uint32_t clock_ms;   // millis(): the ACK table's clock
+
 static void resetLog() {
+  clock_ms = 1000;
   msg_count = 0;
   saves_requested = 0;
   msg_seq = msg_added = 0;
@@ -73,6 +76,12 @@ static void channelConv(uint8_t conv[], int c) {   // convOfChannel: CONV_CHANNE
 
 // ---- messages typed here (ChatClient's own sends)
 
+static int liveEntries(const SentState& st) {   // entries an ACK can still match
+  int n = 0;
+  for (int i = 0; i < MAX_SENT_ACKS; i++) n += st.acks[i].ack != 0 && (int32_t)(clock_ms - st.acks[i].expires) < 0;
+  return n;
+}
+
 // ChatClient::sendDM + sendDMAttempt: ST_SENDING until ACKed or given up
 static Msg* keyboardDM(SentState& st, int to, uint32_t ts, const char* text) {
   Msg* m = msgAdd();
@@ -83,14 +92,14 @@ static Msg* keyboardDM(SentState& st, int to, uint32_t ts, const char* text) {
   m->ack = fakeAck(ts, 0, text);
   m->status = ST_SENDING;
   m->deadline = 5000;
-  expectAck(st, *m);
+  expectAck(st, *m, clock_ms);
   return m;
 }
 
 static void retry(SentState& st, Msg* m) {   // ChatClient::checkDMRetries: the next attempt expects its own ACK
   m->attempt++;
   m->ack = fakeAck(m->sender_ts, m->attempt, m->text);
-  expectAck(st, *m);
+  expectAck(st, *m, clock_ms);
 }
 
 // ChatClient::sendChannel: the engine's "<name>: <text>"
@@ -113,28 +122,28 @@ static void testKeyboardAcks() {
   retry(st, m);
   int saves = saves_requested;
   uint32_t seq = msg_seq;
-  CHECK(ackRecv(st, a0));   // the first attempt's ACK, after the retry
+  CHECK(ackRecv(st, a0, clock_ms));   // the first attempt's ACK, after the retry
   CHECK(msgs[0].status == ST_ACKED && saves_requested > saves && msg_seq > seq);   // saved and redrawn
-  CHECK(!ackRecv(st, a0));   // the same ACK again: already used
+  CHECK(!ackRecv(st, a0, clock_ms));   // the same ACK again: already used
   seq = msg_seq;
-  CHECK(ackRecv(st, msgs[0].ack) && msgs[0].status == ST_ACKED && msg_seq == seq);   // the retry's: no change
+  CHECK(ackRecv(st, msgs[0].ack, clock_ms) && msgs[0].status == ST_ACKED && msg_seq == seq);   // the retry's: no change
   Msg* f = keyboardDM(st, 1, 1800000005, "gave up");
   f->status = ST_FAILED;   // all attempts timed out
-  CHECK(ackRecv(st, f->ack));
+  CHECK(ackRecv(st, f->ack, clock_ms));
   CHECK(msgs[1].status == ST_ACKED);   // an ACK after giving up still shows it arrived
-  CHECK(!ackRecv(st, 0x12345678) && !ackRecv(st, 0));   // not ours; 0 marks a free entry
+  CHECK(!ackRecv(st, 0x12345678, clock_ms) && !ackRecv(st, 0, clock_ms));   // not ours; 0 marks a free entry
   Msg* z = keyboardDM(st, 1, 1800000009, "no ack");
   z->ack = 0;
-  int before = st.ack_next;
-  expectAck(st, *z);
-  CHECK(st.ack_next == before);
+  int before = liveEntries(st);
+  expectAck(st, *z, clock_ms);
+  CHECK(liveEntries(st) == before);   // ACK 0 takes no entry
   Msg* again = keyboardDM(st, 1, 1800000000, "typed");
   Msg* in = msgAdd();   // a received message with the same conversation, second and text is never ours
   memcpy(in->conv, msgs[0].conv, CONV_ID_LEN);
   in->sender_ts = 1800000000;
   snprintf(in->text, sizeof(in->text), "typed");
   CHECK(findSent(msgs[0].conv, 1800000000, msgTextHash(*in)) == again);
-  CHECK(ackRecv(st, again->ack));
+  CHECK(ackRecv(st, again->ack, clock_ms));
   CHECK(again->status == ST_ACKED && in->status == ST_RECV);
 }
 
@@ -145,42 +154,42 @@ static void testSameSecond() {
   SentState st = {};
   Msg* a = keyboardDM(st, 0, 1800000000, "on my way");
   Msg* b = keyboardDM(st, 0, 1800000000, "running late");
-  CHECK(ackRecv(st, a->ack));
+  CHECK(ackRecv(st, a->ack, clock_ms));
   CHECK(msgs[0].status == ST_ACKED && msgs[1].status == ST_SENDING);
-  CHECK(ackRecv(st, b->ack));
+  CHECK(ackRecv(st, b->ack, clock_ms));
   CHECK(msgs[1].status == ST_ACKED);
   // the same text twice in one second is the same packet, queued twice: the recipient's ACK value is the same for both
   Msg* c = keyboardDM(st, 0, 1800000001, "ok");
   keyboardDM(st, 0, 1800000001, "ok");
-  CHECK(ackRecv(st, c->ack));
+  CHECK(ackRecv(st, c->ack, clock_ms));
   CHECK(msgs[2].status == ST_ACKED && msgs[3].status == ST_ACKED);
   // two texts with the same hash, to one contact in one second, can't be told apart: both are marked (an FNV-1a
   // collision found offline; a bound of about 2^-32 per such pair, accepted)
   Msg* d = keyboardDM(st, 2, 1800000050, "msg thttqjvl");
   keyboardDM(st, 2, 1800000050, "msg idahnixt");
   CHECK(msgTextHash(msgs[4]) == msgTextHash(msgs[5]));
-  CHECK(ackRecv(st, d->ack));
+  CHECK(ackRecv(st, d->ack, clock_ms));
   CHECK(msgs[4].status == ST_ACKED && msgs[5].status == ST_ACKED);
   // the same text to two contacts in one second: they send back the same ACK value, which doesn't say who sent it
   Msg* e = keyboardDM(st, 0, 1800000070, "same to both");
   keyboardDM(st, 1, 1800000070, "same to both");
-  CHECK(ackRecv(st, e->ack));
+  CHECK(ackRecv(st, e->ack, clock_ms));
   CHECK(msgs[6].status == ST_SENDING && msgs[7].status == ST_SENDING);   // neither: both are retried, as unanswered
-  CHECK(!ackRecv(st, e->ack));   // nor by a later copy
+  CHECK(!ackRecv(st, e->ack, clock_ms));   // nor by a later copy
   // one ACK value for two different messages (another second, or another text) can only be a hash collision, and
   // is treated the same way: whose it is can't be told
   Msg* f = keyboardDM(st, 0, 1800000080, "first of two");
   Msg* g = msgAdd();
   *g = *f;
   g->sender_ts = 1800000081;
-  expectAck(st, *g);
-  CHECK(ackRecv(st, f->ack) && f->status == ST_SENDING && g->status == ST_SENDING);
+  expectAck(st, *g, clock_ms);
+  CHECK(ackRecv(st, f->ack, clock_ms) && f->status == ST_SENDING && g->status == ST_SENDING);
   Msg* x = keyboardDM(st, 0, 1800000090, "one text");
   Msg* y = msgAdd();
   *y = *x;
   snprintf(y->text, sizeof(y->text), "another text");
-  expectAck(st, *y);
-  CHECK(ackRecv(st, x->ack) && x->status == ST_SENDING && y->status == ST_SENDING);
+  expectAck(st, *y, clock_ms);
+  CHECK(ackRecv(st, x->ack, clock_ms) && x->status == ST_SENDING && y->status == ST_SENDING);
 }
 
 static void testOneEntryPerAck() {
@@ -201,9 +210,9 @@ static void testAckTableFull() {
     snprintf(t, sizeof(t), "msg %d", i);
     keyboardDM(st, 1, 1800000000 + i, t);
   }
-  CHECK(!ackRecv(st, msgs[0].ack));   // its entry was overwritten: not marked (it is retried, as before)
+  CHECK(!ackRecv(st, msgs[0].ack, clock_ms));   // its entry was overwritten: not marked (it is retried, as before)
   CHECK(msgs[0].status == ST_SENDING);
-  CHECK(ackRecv(st, msgs[1].ack) && msgs[1].status == ST_ACKED);
+  CHECK(ackRecv(st, msgs[1].ack, clock_ms) && msgs[1].status == ST_ACKED);
   for (int i = 2; i < msg_count; i++) CHECK(msgs[i].status == ST_SENDING);
 }
 
@@ -216,8 +225,99 @@ static void testAmbiguityNeedsBothEntries() {
   Msg* f = keyboardDM(st, 1, 1800000070, "same to both");
   CHECK(e->ack == f->ack);
   for (int i = 0; i < MAX_SENT_ACKS - 1; i++) keyboardDM(st, 2, 1800000100 + i, "later");   // e's entry overwritten
-  CHECK(ackRecv(st, e->ack));   // contact 0 may have sent it, but only f's entry is left
+  CHECK(ackRecv(st, e->ack, clock_ms));   // contact 0 may have sent it, but only f's entry is left
   CHECK(e->status == ST_SENDING && f->status == ST_ACKED);
+}
+
+// A full table (every entry kept) overwrites the oldest entry.
+static void testFullTableOverwritesOldest() {
+  resetLog();
+  SentState st = {};
+  Msg* m[MAX_SENT_ACKS + 1];
+  for (int i = 0; i <= MAX_SENT_ACKS; i++) {
+    char t[16];
+    snprintf(t, sizeof(t), "msg %d", i);
+    m[i] = keyboardDM(st, 1, 1800000000 + i, t);
+    clock_ms += 1000;
+  }
+  Msg* none = msgAdd();   // a DM attempt with no ACK value
+  contactConv(none->conv, 2);
+  none->out = 1;
+  none->sender_ts = 1800000100;
+  none->status = ST_SENDING;
+  expectAck(st, *none, clock_ms);   // expects nothing: takes no entry, even from a full table
+  CHECK(liveEntries(st) == MAX_SENT_ACKS);
+  CHECK(!ackRecv(st, m[0]->ack, clock_ms));   // the oldest was overwritten
+  for (int i = 1; i <= MAX_SENT_ACKS; i++) CHECK(ackRecv(st, m[i]->ack, clock_ms));
+}
+
+// An entry is kept ACK_LIFETIME_MS after its attempt went out, then matches nothing: a stale entry can't mark a
+// message long after it was sent (by a late copy or another node's ACK with the same value).
+static void testAckExpires() {
+  resetLog();
+  SentState st = {};
+  Msg* m = keyboardDM(st, 0, 1800000000, "expires");
+  Msg* n = keyboardDM(st, 1, 1800000001, "expires too");
+  Msg* o = keyboardDM(st, 2, 1800000002, "five minutes late");
+  clock_ms += 300000;   // past the slowest preset's three attempts
+  CHECK(ackRecv(st, o->ack, clock_ms) && o->status == ST_ACKED);
+  clock_ms += ACK_LIFETIME_MS - 300000 - 1;
+  CHECK(ackRecv(st, m->ack, clock_ms) && m->status == ST_ACKED);   // late, but in time: [ok]
+  clock_ms += 1;
+  CHECK(!ackRecv(st, n->ack, clock_ms) && n->status == ST_SENDING);   // too late: not ours any more
+  CHECK(liveEntries(st) == 0);
+}
+
+// The same attempt again (attempts 4-7 repeat the ACKs of 0-3, an app retry) goes on air again: its entry is kept for
+// the lifetime from then.
+static void testRepeatedAttemptRenews() {
+  resetLog();
+  SentState st = {};
+  Msg* m = keyboardDM(st, 0, 1800000000, "renewed");
+  uint32_t a0 = m->ack;
+  for (int a = 1; a < 4; a++) retry(st, m);
+  clock_ms += ACK_LIFETIME_MS / 2;
+  retry(st, m);   // attempt 4: attempt 0's ACK again
+  CHECK(m->ack == a0);
+  clock_ms += ACK_LIFETIME_MS / 2 + 1000;   // attempts 1-3 have expired, attempt 0's entry has not
+  CHECK(liveEntries(st) == 1);
+  CHECK(ackRecv(st, a0, clock_ms) && m->status == ST_ACKED);
+}
+
+// Free and expired entries are taken before a live one is overwritten, and when all are live the oldest goes.
+static void testExpiredEntriesReusedFirst() {
+  resetLog();
+  SentState st = {};
+  Msg* old[MAX_SENT_ACKS];
+  for (int i = 0; i < MAX_SENT_ACKS; i++) {
+    char t[16];
+    snprintf(t, sizeof(t), "old %d", i);
+    old[i] = keyboardDM(st, 1, 1800000000 + i, t);
+    if (i == MAX_SENT_ACKS / 2 - 1) clock_ms += ACK_LIFETIME_MS / 2;   // the first half is older
+  }
+  clock_ms += ACK_LIFETIME_MS / 2;   // the first half has expired
+  for (int i = 0; i < MAX_SENT_ACKS / 2; i++) {
+    char t[16];
+    snprintf(t, sizeof(t), "new %d", i);
+    keyboardDM(st, 2, 1800001000 + i, t);
+  }
+  for (int i = MAX_SENT_ACKS / 2; i < MAX_SENT_ACKS; i++) CHECK(ackRecv(st, old[i]->ack, clock_ms));   // all kept
+  CHECK(liveEntries(st) == MAX_SENT_ACKS / 2);
+  Msg* x = keyboardDM(st, 3, 1800002000, "fills up");   // a free entry again (the old ones were used)
+  CHECK(liveEntries(st) == MAX_SENT_ACKS / 2 + 1 && ackRecv(st, x->ack, clock_ms));
+}
+
+// millis() wraps every 49.7 days: an entry made just before is kept its lifetime and no longer.
+static void testLifetimeAcrossWrap() {
+  resetLog();
+  clock_ms = 0xFFFFFFFFu - 1000;
+  SentState st = {};
+  Msg* m = keyboardDM(st, 0, 1800000000, "wraps");
+  Msg* n = keyboardDM(st, 1, 1800000001, "wraps too");
+  clock_ms += ACK_LIFETIME_MS - 1;
+  CHECK(ackRecv(st, m->ack, clock_ms));
+  clock_ms += 1;
+  CHECK(!ackRecv(st, n->ack, clock_ms));
 }
 
 static void testEvictedRecord() {
@@ -226,7 +326,7 @@ static void testEvictedRecord() {
   uint32_t ack = keyboardDM(st, 0, 1800000000, "pushed out")->ack;
   keyboardDM(st, 1, 1800000001, "stays");
   msgRemove(0);   // pushed out of the full log
-  CHECK(ackRecv(st, ack));   // expected, but its message is gone: nothing else is marked
+  CHECK(ackRecv(st, ack, clock_ms));   // expected, but its message is gone: nothing else is marked
   CHECK(msg_count == 1 && msgs[0].status == ST_SENDING);
 }
 
@@ -589,7 +689,7 @@ struct World {
       conv[0] = CONV_CHANNEL;
       memcpy(&conv[1], W->engine.secrets[s.channel], CONV_ID_LEN - 1);
     }
-    logAppSend(W->st, s, conv, W->engine.node_name, W->now);
+    logAppSend(W->st, s, conv, W->engine.node_name, W->now, clock_ms);
   }
   // the app sends a command; the engine reads and handles it in its next loop
   void command(const uint8_t* f, size_t len) {
@@ -662,7 +762,7 @@ static void testDmLogged() {
   CHECK(msg_added == 1);
   CHECK(saves_requested > 0);
   // its ACK marks it
-  CHECK(ackRecv(w->st, m.ack));
+  CHECK(ackRecv(w->st, m.ack, clock_ms));
   CHECK(m.status == ST_ACKED);
   delete w;
 }
@@ -920,7 +1020,7 @@ static void testMalformedFrames() {
   s.dm = true;
   s.text = &f[13];
   s.text_len = 161;
-  CHECK(logAppSend(st, s, NULL, "Tester", 1) == NULL && msg_count == 0);
+  CHECK(logAppSend(st, s, NULL, "Tester", 1, clock_ms) == NULL && msg_count == 0);
 }
 
 static void testChannelText() {
@@ -973,7 +1073,7 @@ static void testChannelText() {
   s.text_len = 4;
   uint8_t conv[CONV_ID_LEN];
   channelConv(conv, 0);
-  Msg* m = logAppSend(w->st, s, conv, name, 1);
+  Msg* m = logAppSend(w->st, s, conv, name, 1, clock_ms);
   CHECK(m && strlen(m->text) == 160 && m->text[157] == 'N' && m->text[158] == ':');
   delete w;
 }
@@ -1018,15 +1118,15 @@ static void testDmRetries() {
   for (int i = 0; i < MAX_SENT_ACKS; i++) entries += w->st.acks[i].ack != 0;
   CHECK(entries == 4);   // one per distinct ACK
   // a late ACK of the first attempt
-  CHECK(ackRecv(w->st, acks[0]));
+  CHECK(ackRecv(w->st, acks[0], clock_ms));
   CHECK(msgs[0].status == ST_ACKED);
   // the app didn't hear it (it never learns ACKs it missed) and sends again: still ACKed
   w->dm(APP_TXT_PLAIN, 2, 1800000000, 1, "are you there?");
   CHECK(msg_count == 1 && msgs[0].status == ST_ACKED && msgs[0].attempt == 2);
   // the same ACK twice, and an ACK of another attempt: nothing changes
   int seq = (int)msg_seq;
-  CHECK(!ackRecv(w->st, acks[0]));
-  CHECK(ackRecv(w->st, acks[1]));
+  CHECK(!ackRecv(w->st, acks[0], clock_ms));
+  CHECK(ackRecv(w->st, acks[1], clock_ms));
   CHECK(msgs[0].status == ST_ACKED && (int)msg_seq == seq);
   CHECK(noAppRetries());
   delete w;
@@ -1043,23 +1143,23 @@ static void testNewSendOrRetry() {
   w->dm(APP_TXT_PLAIN, 0, 1800000060, 1, "ok");   // the same message, to another contact
   uint32_t a3 = w->lastAck();
   CHECK(msg_count == 4);
-  CHECK(ackRecv(w->st, a2));
+  CHECK(ackRecv(w->st, a2, clock_ms));
   CHECK(msgs[2].status == ST_ACKED);
   CHECK(msgs[0].status == ST_SENT && msgs[1].status == ST_SENT && msgs[3].status == ST_SENT);
-  CHECK(ackRecv(w->st, a0));
+  CHECK(ackRecv(w->st, a0, clock_ms));
   CHECK(msgs[0].status == ST_ACKED && msgs[1].status == ST_SENT && msgs[3].status == ST_SENT);
   // The ACK doesn't depend on the recipient, and doesn't say who sent it: the same text to two contacts in one
   // second expects one ACK value from both. Whichever of them sent it, it marks neither, and later copies nothing.
   CHECK(a3 == a1);
-  CHECK(ackRecv(w->st, a1));
+  CHECK(ackRecv(w->st, a1, clock_ms));
   CHECK(msgs[1].status == ST_SENT && msgs[3].status == ST_SENT);
-  CHECK(!ackRecv(w->st, a3));
+  CHECK(!ackRecv(w->st, a3, clock_ms));
   CHECK(msgs[1].status == ST_SENT && msgs[3].status == ST_SENT);
   w->dm(APP_TXT_PLAIN, 1, 1800000060, 1, "ok");   // a retry to one of them: its own ACK, for that contact only
-  CHECK(ackRecv(w->st, w->lastAck()));
+  CHECK(ackRecv(w->st, w->lastAck(), clock_ms));
   CHECK(msgs[3].status == ST_ACKED && msgs[1].status == ST_SENT);
-  CHECK(!ackRecv(w->st, 0x12345678));   // not ours
-  CHECK(!ackRecv(w->st, 0));
+  CHECK(!ackRecv(w->st, 0x12345678, clock_ms));   // not ours
+  CHECK(!ackRecv(w->st, 0, clock_ms));
   delete w;
 }
 
@@ -1069,9 +1169,9 @@ static void testKeyboardAndAppSameSecond() {
   w->dm(APP_TXT_PLAIN, 0, 1800000000, 0, "sent from the phone");   // the same contact and second
   uint32_t app_ack = w->lastAck();
   CHECK(msg_count == 2 && msgs[0].out == OUT_DEVICE && msgs[1].out == OUT_APP);
-  CHECK(ackRecv(w->st, msgs[0].ack));   // the keyboard one's ACK: before, the newest record of that second got it
+  CHECK(ackRecv(w->st, msgs[0].ack, clock_ms));   // the keyboard one's ACK: before, the newest record of that second got it
   CHECK(msgs[0].status == ST_ACKED && msgs[1].status == ST_SENT);
-  CHECK(ackRecv(w->st, app_ack));
+  CHECK(ackRecv(w->st, app_ack, clock_ms));
   CHECK(msgs[1].status == ST_ACKED);
   // the same text typed and sent from the app in one second: the same packet, queued twice; the recipient's ACK
   // value is the same for both, so it marks both
@@ -1079,7 +1179,7 @@ static void testKeyboardAndAppSameSecond() {
   w->dm(APP_TXT_PLAIN, 0, 1800000010, 0, "same");
   CHECK(msg_count == 4 && msgs[3].out == OUT_APP);   // the app's is not merged into the keyboard's record
   CHECK(w->lastAck() == msgs[2].ack);
-  CHECK(ackRecv(w->st, msgs[2].ack));
+  CHECK(ackRecv(w->st, msgs[2].ack, clock_ms));
   CHECK(msgs[2].status == ST_ACKED && msgs[3].status == ST_ACKED);
   delete w;
 }
@@ -1094,10 +1194,25 @@ static void testAppAckTableFull() {
     if (i == 0) first = w->lastAck();
   }
   CHECK(msg_count == MAX_SENT_ACKS + 1);
-  CHECK(!ackRecv(w->st, first));   // its entry was overwritten: the message stays sent, not ACKed
+  CHECK(!ackRecv(w->st, first, clock_ms));   // its entry was overwritten: the message stays sent, not ACKed
   for (int i = 0; i < msg_count; i++) CHECK(msgs[i].status == ST_SENT);
-  CHECK(ackRecv(w->st, msgs[msg_count - 1].ack));
+  CHECK(ackRecv(w->st, msgs[msg_count - 1].ack, clock_ms));
   CHECK(msgs[msg_count - 1].status == ST_ACKED && msgs[0].status == ST_SENT);
+  delete w;
+}
+
+// An app DM's entry expires like a typed one's: a late ACK no longer marks it.
+static void testAppAckExpires() {
+  World* w = new World();
+  clock_ms = 5000000;   // an hour and a half after boot
+  w->dm(APP_TXT_PLAIN, 0, 1800000000, 0, "app, in time");
+  uint32_t in_time = w->lastAck();
+  w->dm(APP_TXT_PLAIN, 0, 1800000001, 0, "app, then late");
+  uint32_t late = w->lastAck();
+  clock_ms += ACK_LIFETIME_MS - 1;
+  CHECK(ackRecv(w->st, in_time, clock_ms) && msgs[0].status == ST_ACKED);
+  clock_ms += 1;
+  CHECK(!ackRecv(w->st, late, clock_ms) && msgs[1].status == ST_SENT);
   delete w;
 }
 
@@ -1111,7 +1226,7 @@ static void testAppEvicted() {
     w->chan(APP_TXT_PLAIN, 0, 1800000100 + i, t);
   }
   CHECK(msg_count == MSG_LOG_SIZE && msgs[0].conv[0] == CONV_CHANNEL);
-  CHECK(ackRecv(w->st, ack));   // expected, but its message is gone: nothing is marked
+  CHECK(ackRecv(w->st, ack, clock_ms));   // expected, but its message is gone: nothing is marked
   for (int i = 0; i < msg_count; i++) CHECK(msgs[i].status == ST_SENT);
   w->dm(APP_TXT_PLAIN, 1, 1800000000, 0, "old one");   // a retry of it comes back as a new record
   CHECK(msgs[msg_count - 1].out == OUT_APP && strcmp(msgs[msg_count - 1].text, "old one") == 0);
@@ -1235,7 +1350,7 @@ static void testPersisted() {
   CHECK(saves_requested > saves);   // so does a retry (attempt and expected ACK)
   saves = saves_requested;
   uint32_t seq = msg_seq;
-  CHECK(ackRecv(w->st, ack));
+  CHECK(ackRecv(w->st, ack, clock_ms));
   CHECK(saves_requested > saves && msg_seq > seq);   // and an ACK, with a redraw
   w->chan(APP_TXT_PLAIN, 0, 1800000001, "channel line");
   // what store.cpp writes (the records as they are in memory) is byte for byte the fixtures
@@ -1309,6 +1424,11 @@ int main() {
   testOneEntryPerAck();
   testAckTableFull();
   testAmbiguityNeedsBothEntries();
+  testFullTableOverwritesOldest();
+  testAckExpires();
+  testRepeatedAttemptRenews();
+  testExpiredEntriesReusedFirst();
+  testLifetimeAcrossWrap();
   testEvictedRecord();
   testEchoes();
   testEchoSameMessage();
@@ -1328,6 +1448,7 @@ int main() {
   testNewSendOrRetry();
   testKeyboardAndAppSameSecond();
   testAppAckTableFull();
+  testAppAckExpires();
   testAppEvicted();
   testPrefixTwins();
   testAppEchoes();

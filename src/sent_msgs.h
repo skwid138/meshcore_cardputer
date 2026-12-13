@@ -6,19 +6,28 @@
 
 // ---- outgoing records: DM ACKs and channel repeats
 
-#define MAX_SENT_ACKS  16   // expected ACKs of recent DM attempts (each attempt has its own), oldest overwritten
+#define MAX_SENT_ACKS  16   // expected ACKs of recent DM attempts (each attempt has its own)
+// An expected ACK is kept this long after its attempt went out (millis()), then matches nothing. MeshCore waits
+// 500 ms + 16 x the packet's airtime for a flood attempt's ACK (MyMesh.cpp calcFloodTimeoutMillisFor): about a minute
+// for a long DM at the slowest preset here (SF11, 125 kHz), about 4 minutes at SF12, 62.5 kHz. An ACK later than this
+// is dropped, and an entry no longer waits for one indefinitely. (Narrower bandwidths, which the app can set, make an
+// attempt wait longer than this: their late ACKs are dropped too.)
+#define ACK_LIFETIME_MS  600000UL
 #define ECHO_HASH_LEN  8    // MeshCore's MAX_HASH_SIZE: a packet hash, the same at every hop
 
 // A message is known by its conversation, sender timestamp and text: one second can carry several messages. The text
 // is kept as a 32-bit hash, so two different texts with the same hash, conversation and second can't be told apart:
 // an ACK of either marks both delivered (a typed one is then no longer retried), and repeats of either count on the
 // newer one. Accepted: about 2^-32 per such pair (logAppSend still compares the app's texts in full).
-struct SentAck { uint32_t ack, sender_ts, text_hash; uint8_t conv[CONV_ID_LEN]; };
+struct SentAck {
+  uint32_t ack, sender_ts, text_hash;
+  uint32_t expires;          // millis(): ACK_LIFETIME_MS after the attempt went out
+  uint8_t  conv[CONV_ID_LEN];
+};
 enum { ECHO_OFF, ECHO_WAIT_TX, ECHO_COUNT };
 
 struct SentState {
-  SentAck acks[MAX_SENT_ACKS];
-  int ack_next;
+  SentAck acks[MAX_SENT_ACKS];   // free (ack 0) and expired entries are taken first, else the oldest
   // our latest channel message, to count repeaters re-sending it (like the apps' "heard N repeats"): its packet hash
   // is taken when it is transmitted (echoTx), then received packets with that hash are its repeats
   uint8_t  echo;          // ECHO_*
@@ -30,8 +39,8 @@ struct SentState {
 
 uint32_t msgTextHash(const Msg& m);
 Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash);   // newest outgoing record, or NULL
-void expectAck(SentState& st, const Msg& m);     // a DM attempt went out: m.ack is the ACK it expects
-bool ackRecv(SentState& st, uint32_t ack);       // true = one we expected: its message is ACKed (if still logged)
+void expectAck(SentState& st, const Msg& m, uint32_t ms);   // a DM attempt went out at ms: m.ack is the ACK it expects
+bool ackRecv(SentState& st, uint32_t ack, uint32_t ms);     // true = one we expected: its message is ACKed (if logged)
 void echoArm(SentState& st, const Msg* m);       // a channel message was just queued to send (NULL: one not logged)
 void echoTx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]);   // a channel packet of ours was transmitted
 void echoRx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]);   // a channel packet was received
@@ -117,4 +126,6 @@ public:
 // Logs an accepted app send: a new record, or the same message again (same conversation, sender timestamp and text:
 // an app retry) updated in place, never losing an ACK. chan_conv: a channel message's conversation (convOfChannel);
 // DMs take theirs from the key. node_name: ours, which the engine puts in front of channel text. NULL = not logged.
-Msg* logAppSend(SentState& st, const AppSend& s, const uint8_t chan_conv[], const char* node_name, uint32_t now);
+// now: our clock, for the record; ms: millis(), for the ACK it expects.
+Msg* logAppSend(SentState& st, const AppSend& s, const uint8_t chan_conv[], const char* node_name, uint32_t now,
+                uint32_t ms);
