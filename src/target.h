@@ -14,6 +14,7 @@ public:
   void begin();   // M5Cardputer (display, keyboard) + Cap LoRa RF switch
   const char* getManufacturerName() const override { return "M5Stack Cardputer-Adv"; }
   uint8_t battPercent();
+  bool handleCommand(const char* command, uint32_t sender_timestamp, char* reply) override;   // main.cpp
 };
 
 // MeshCore's SX1262 wrapper, plus the 16-symbol preamble and hooks so the device UI sees every packet in and out
