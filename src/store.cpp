@@ -1,4 +1,5 @@
 #include <SPIFFS.h>
+#include "file_swap.h"
 #include "store.h"
 
 #define LAZY_SAVE_MILLIS  5000
@@ -20,30 +21,28 @@ static bool readFile(const char* path, void* dest, size_t len) {
 }
 
 // A reset, power loss or full flash during a save must never lose the previous file: write "<path>.tmp", check
-// it, then swap it in. SPIFFS can't rename onto an existing file, so the old one goes first; recoverFile() finishes
-// a swap that a reset interrupted.
-static bool writeFile(const char* path, const void* src, size_t len) {
-  char tmp[32];
-  snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-  File f = SPIFFS.open(tmp, "w", true);
+// that all of it is there, then swap it in (file_swap.h). These are the SPIFFS calls it makes.
+static bool spiffsWrite(const char* path, const void* src, size_t len) {
+  File f = SPIFFS.open(path, "w", true);
   if (!f) return false;
   bool ok = f.write((const uint8_t*)src, len) == len;
   f.close();
-  if (!ok) {   // e.g. flash full: keep the old file
-    SPIFFS.remove(tmp);
-    return false;
-  }
-  SPIFFS.remove(path);
-  return SPIFFS.rename(tmp, path);
+  return ok;
 }
 
-static void recoverFile(const char* path) {
-  char tmp[32];
-  snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-  if (!SPIFFS.exists(tmp)) return;
-  if (SPIFFS.exists(path)) SPIFFS.remove(tmp);   // stopped while writing the temp file: the old file is intact
-  else SPIFFS.rename(tmp, path);                  // stopped after removing the old file: the temp file is complete
+static long spiffsSize(const char* path) {
+  File f = SPIFFS.open(path, "r");
+  long size = f && !f.isDirectory() ? (long)f.size() : -1;   // on SPIFFS a missing path opens as a directory
+  f.close();
+  return size;
 }
+
+static bool spiffsRemove(const char* path) { return SPIFFS.remove(path); }
+static bool spiffsRename(const char* from, const char* to) { return SPIFFS.rename(from, to); }
+static const FileOps SPIFFS_FILES = { spiffsWrite, spiffsSize, spiffsRemove, spiffsRename };
+
+static bool writeFile(const char* path, const void* src, size_t len) { return swapSave(SPIFFS_FILES, path, src, len); }
+static void recoverFile(const char* path) { swapRecover(SPIFFS_FILES, path); }
 
 // ---- prefs ----
 
