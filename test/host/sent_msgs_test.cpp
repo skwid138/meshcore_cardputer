@@ -216,17 +216,42 @@ static void testAckTableFull() {
   for (int i = 2; i < msg_count; i++) CHECK(msgs[i].status == ST_SENDING);
 }
 
-// The ACK value two contacts may send back is caught only while both entries are kept. Once one is overwritten, the
-// other takes that ACK, whichever contact sent it: a documented limit, pinned here so that a fix shows.
-static void testAmbiguityNeedsBothEntries() {
+// The ACK value two contacts may send back is recognised when the second entry is made, and stays so: once one entry
+// is overwritten (16 newer attempts within the lifetime), the other still marks nothing (before this, it took the
+// ACK, whichever contact sent it).
+static void testAmbiguityOutlivesEviction() {
   resetLog();
   SentState st = {};
   Msg* e = keyboardDM(st, 0, 1800000070, "same to both");
   Msg* f = keyboardDM(st, 1, 1800000070, "same to both");
   CHECK(e->ack == f->ack);
-  for (int i = 0; i < MAX_SENT_ACKS - 1; i++) keyboardDM(st, 2, 1800000100 + i, "later");   // e's entry overwritten
-  CHECK(ackRecv(st, e->ack, clock_ms));   // contact 0 may have sent it, but only f's entry is left
-  CHECK(e->status == ST_SENDING && f->status == ST_ACKED);
+  for (int i = 0; i < MAX_SENT_ACKS - 1; i++) {   // e's entry overwritten, the oldest live one
+    clock_ms += 1000;
+    keyboardDM(st, 2, 1800000100 + i, "later");
+  }
+  CHECK(ackRecv(st, e->ack, clock_ms));   // one we expected, but either contact may have sent it
+  CHECK(e->status == ST_SENDING && f->status == ST_SENDING);
+  CHECK(!ackRecv(st, e->ack, clock_ms));   // and no later copy marks one either
+  // the same text to one contact only, in another second, is not ambiguous
+  Msg* g = keyboardDM(st, 0, 1800000200, "same to both");
+  CHECK(ackRecv(st, g->ack, clock_ms) && g->status == ST_ACKED);
+}
+
+// Both entries are marked: whichever goes first (here the newer one, after the older one's attempt went out again),
+// the other still marks nothing.
+static void testAmbiguityKeptByEither() {
+  resetLog();
+  SentState st = {};
+  Msg* e = keyboardDM(st, 0, 1800000070, "same to both");
+  clock_ms += 1000;
+  Msg* f = keyboardDM(st, 1, 1800000070, "same to both");
+  clock_ms += 1000;
+  expectAck(st, *e, clock_ms);   // e's attempt again: its entry is now the newer one
+  for (int i = 0; i < MAX_SENT_ACKS - 1; i++) {   // f's entry, now the oldest, is overwritten
+    clock_ms += 1000;
+    keyboardDM(st, 2, 1800000100 + i, "later");
+  }
+  CHECK(ackRecv(st, e->ack, clock_ms) && e->status == ST_SENDING && f->status == ST_SENDING);
 }
 
 // A full table (every entry kept) overwrites the oldest entry.
@@ -249,6 +274,20 @@ static void testFullTableOverwritesOldest() {
   CHECK(liveEntries(st) == MAX_SENT_ACKS);
   CHECK(!ackRecv(st, m[0]->ack, clock_ms));   // the oldest was overwritten
   for (int i = 1; i <= MAX_SENT_ACKS; i++) CHECK(ackRecv(st, m[i]->ack, clock_ms));
+}
+
+// The same, when the second entry is the one that overwrites the first (the table is full and it is the oldest).
+static void testAmbiguousWhenOverwriting() {
+  resetLog();
+  SentState st = {};
+  Msg* e = keyboardDM(st, 0, 1800000070, "same to both");
+  for (int i = 0; i < MAX_SENT_ACKS - 1; i++) {
+    clock_ms += 1000;
+    keyboardDM(st, 2, 1800000100 + i, "later");
+  }
+  Msg* f = keyboardDM(st, 1, 1800000070, "same to both");   // takes e's entry
+  CHECK(e->ack == f->ack);
+  CHECK(ackRecv(st, f->ack, clock_ms) && e->status == ST_SENDING && f->status == ST_SENDING);
 }
 
 // An entry is kept ACK_LIFETIME_MS after its attempt went out, then matches nothing: a stale entry can't mark a
@@ -1423,7 +1462,9 @@ int main() {
   testSameSecond();
   testOneEntryPerAck();
   testAckTableFull();
-  testAmbiguityNeedsBothEntries();
+  testAmbiguityOutlivesEviction();
+  testAmbiguousWhenOverwriting();
+  testAmbiguityKeptByEither();
   testFullTableOverwritesOldest();
   testAckExpires();
   testRepeatedAttemptRenews();

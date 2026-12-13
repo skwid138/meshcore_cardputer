@@ -33,6 +33,9 @@ static bool sameMessage(const SentAck& a, const SentAck& b) {
 
 // Attempts 4 and up expect the same ACKs as 0-3 (MeshCore hashes attempt & 3; the app makes up to 8): one entry each,
 // kept for the lifetime from its latest attempt. A new entry takes a free or expired one, else the oldest.
+// An ACK doesn't say who sent it, and its value doesn't depend on the recipient: the same text sent to two contacts
+// in the same second expects the same ACK from both. That is seen here, when the second entry is made, and both are
+// marked ambiguous for as long as they are kept, so it still holds once one of them has been overwritten.
 void expectAck(SentState& st, const Msg& m, uint32_t ms) {
   if (m.ack == 0) return;   // 0 marks a free entry
   SentAck e = {};
@@ -53,17 +56,18 @@ void expectAck(SentState& st, const Msg& m, uint32_t ms) {
       slot = a;   // the oldest so far
     }
   }
+  for (int a = 0; a < MAX_SENT_ACKS; a++) {
+    SentAck& sa = st.acks[a];
+    if (live(sa, ms) && sa.ack == e.ack) sa.ambiguous = e.ambiguous = true;   // another message (or the one replaced)
+  }
   st.acks[slot] = e;
 }
 
 // An ACK may belong to any attempt, and over many flood hops it can arrive after a retry or after giving up (within
 // the lifetime). It marks every record of its message: the same message logged twice (typed here and sent by the app
-// in the same second) went on air as the same packet, so the ACK is for both. An ACK doesn't say who sent it, and its
-// value doesn't depend on the recipient: the same text sent to two contacts in the same second expects the same ACK
-// from both. Such an ACK marks neither, and both entries are dropped, so no later copy of it can mark the wrong one.
-// That is seen only while both entries are kept: once one is overwritten (MAX_SENT_ACKS newer attempts within the
-// lifetime), the other takes the ACK, whoever sent it. An ACK is a 32-bit value heard on air: another node's ACK with
-// the value of an entry still kept marks ours too (the protocol can't tell them apart).
+// in the same second) went on air as the same packet, so the ACK is for both. An ambiguous ACK marks nothing, and its
+// entries are dropped, so no later copy of it can mark the wrong one. An ACK is a 32-bit value heard on air: another
+// node's ACK with the value of an entry still kept marks ours too (the protocol can't tell them apart).
 bool ackRecv(SentState& st, uint32_t ack, uint32_t ms) {
   if (ack == 0) return false;   // 0 marks a free entry
   int first = -1;
@@ -71,7 +75,7 @@ bool ackRecv(SentState& st, uint32_t ack, uint32_t ms) {
   for (int a = 0; a < MAX_SENT_ACKS; a++) {
     if (!live(st.acks[a], ms) || st.acks[a].ack != ack) continue;
     if (first < 0) first = a;
-    else if (!sameMessage(st.acks[first], st.acks[a])) ambiguous = true;
+    if (st.acks[a].ambiguous) ambiguous = true;
   }
   if (first < 0) return false;
   if (ambiguous) {

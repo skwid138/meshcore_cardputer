@@ -23,6 +23,7 @@ struct SentAck {
   uint32_t ack, sender_ts, text_hash;
   uint32_t expires;          // millis(): ACK_LIFETIME_MS after the attempt went out
   uint8_t  conv[CONV_ID_LEN];
+  bool     ambiguous;        // another message expected the same ACK value while this one was kept
 };
 enum { ECHO_OFF, ECHO_WAIT_TX, ECHO_COUNT };
 
