@@ -1,8 +1,7 @@
 #include <SPIFFS.h>
 #include "file_swap.h"
+#include "lazy_save.h"
 #include "store.h"
-
-#define LAZY_SAVE_MILLIS  5000
 
 Prefs prefs;
 uint32_t msg_seq = 0;
@@ -10,7 +9,7 @@ uint32_t msg_added = 0;
 
 static Msg msgs[MSG_LOG_SIZE];   // oldest first
 static int msg_count = 0;
-static uint32_t msgs_save_at = 0;
+static LazySave msgs_save;      // when the log is saved (lazy_save.h)
 
 static bool readFile(const char* path, void* dest, size_t len) {
   File f = SPIFFS.open(path, "r");
@@ -185,7 +184,7 @@ Msg* msgAdd() {
   return m;
 }
 
-void msgsChanged() { msgs_save_at = millis() + LAZY_SAVE_MILLIS; }
+void msgsChanged() { lazyChanged(msgs_save, millis()); }
 
 void msgsDeleteConv(const uint8_t conv[]) {
   for (int i = msg_count - 1; i >= 0; i--) {
@@ -207,23 +206,22 @@ void msgsLoad() {
 }
 
 static void msgsSave() {
-  if (!writeFile("/msgs", msgs, msg_count * sizeof(Msg))) Serial.println("msgs save failed");
+  bool ok = writeFile("/msgs", msgs, msg_count * sizeof(Msg));
+  lazyAttempted(msgs_save, millis(), ok);   // unsaved until a save completes
+  if (!ok) {
+    Serial.printf("msgs save failed (%u of %u attempts), next try in %u s\n", (unsigned)msgs_save.failed,
+                  (unsigned)msgs_save.attempts, (unsigned)(LAZY_RETRY_MS / 1000));
+  }
 }
 
 // ---- housekeeping ----
 
 void storeLoop() {
-  uint32_t now = millis();
-  if (msgs_save_at && (int32_t)(now - msgs_save_at) >= 0) {
-    msgs_save_at = 0;
-    msgsSave();
-  }
+  if (lazyDue(msgs_save, millis())) msgsSave();
 }
 
 void storeFlush() {
-  if (!msgs_save_at) return;
-  msgs_save_at = 0;
-  msgsSave();
+  if (msgs_save.unsaved) msgsSave();   // at once, even while a failed save waits for its retry
 }
 
 void storeWipe() {
