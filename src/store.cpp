@@ -10,6 +10,7 @@ uint32_t msg_added = 0;
 static Msg msgs[MSG_LOG_SIZE];   // oldest first
 static int msg_count = 0;
 static LazySave msgs_save;      // when the log is saved (lazy_save.h)
+static bool msgs_in_tmp = false;   // the log on flash is only in /msgs.tmp, its rename failing (loadFrom)
 
 static bool readFile(const char* path, void* dest, size_t len) {
   File f = SPIFFS.open(path, "r");
@@ -41,7 +42,14 @@ static bool spiffsRename(const char* from, const char* to) { return SPIFFS.renam
 static const FileOps SPIFFS_FILES = { spiffsWrite, spiffsSize, spiffsRemove, spiffsRename };
 
 static bool writeFile(const char* path, const void* src, size_t len) { return swapSave(SPIFFS_FILES, path, src, len); }
-static void recoverFile(const char* path) { swapRecover(SPIFFS_FILES, path); }
+
+// At boot: the file to read and its size (file_swap.h swapLoad). That is path, or its temp file while it is the only
+// copy because its rename keeps failing: read from there, never written over; saves of path fail until a rename works.
+static long loadFrom(const char* path, char* name, size_t size) {
+  long n = swapLoad(SPIFFS_FILES, path, name, size);
+  if (strcmp(name, path) != 0) Serial.printf("%s: only in %s (rename failed): read there, saves wait\n", path, name);
+  return n;
+}
 
 // ---- prefs ----
 
@@ -64,8 +72,9 @@ void prefsDefaults() {
 
 void prefsLoad() {
   prefsDefaults();
-  recoverFile("/prefs");
-  File f = SPIFFS.open("/prefs", "r");
+  char from[32];
+  loadFrom("/prefs", from, sizeof(from));
+  File f = SPIFFS.open(from, "r");
   if (!f) return;
   f.read((uint8_t*)&prefs, sizeof(prefs));   // a shorter (older) file leaves the newer fields at their defaults
   f.close();
@@ -90,8 +99,9 @@ int quickCount() {
 }
 
 void quickLoad() {
-  recoverFile("/quick");
-  if (readFile("/quick", quick, sizeof(quick))) {
+  char from[32];
+  loadFrom("/quick", from, sizeof(from));
+  if (readFile(from, quick, sizeof(quick))) {
     for (int i = 0; i < QUICK_COUNT; i++) quick[i][QUICK_LEN - 1] = 0;
     return;
   }
@@ -195,8 +205,13 @@ void msgsDeleteConv(const uint8_t conv[]) {
 }
 
 void msgsLoad() {
-  recoverFile("/msgs");
-  File f = SPIFFS.open("/msgs", "r");
+  char from[32];
+  long size = loadFrom("/msgs", from, sizeof(from));
+  msgs_in_tmp = strcmp(from, "/msgs") != 0;
+  if (msgs_in_tmp && !wholeRecords(size, sizeof(Msg), MSG_LOG_SIZE)) {   // torn, or not ours
+    Serial.printf("msgs: %ld bytes, not a whole log: its whole records are read\n", size);   // as once renamed in
+  }
+  File f = SPIFFS.open(from, "r");
   if (!f) return;
   while (msg_count < MSG_LOG_SIZE && f.read((uint8_t*)&msgs[msg_count], sizeof(Msg)) == sizeof(Msg)) {
     Msg& m = msgs[msg_count++];
@@ -207,6 +222,7 @@ void msgsLoad() {
 
 static void msgsSave() {
   bool ok = writeFile("/msgs", msgs, msg_count * sizeof(Msg));
+  if (ok) msgs_in_tmp = false;              // the save finished the swap first
   lazyAttempted(msgs_save, millis(), ok);   // unsaved until a save completes
   if (!ok) {
     Serial.printf("msgs save failed (%u of %u attempts), next try in %u s\n", (unsigned)msgs_save.failed,
@@ -221,6 +237,7 @@ void storeLoop() {
 }
 
 const LazySave& msgsSaveState() { return msgs_save; }
+bool msgsOnlyInTmp() { return msgs_in_tmp; }
 
 void storeFlush() {
   if (msgs_save.unsaved) msgsSave();   // at once, even while a failed save waits for its retry

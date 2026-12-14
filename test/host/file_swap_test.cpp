@@ -5,7 +5,8 @@
 // than was written (Arduino's buffered File::write and void close()). A fault hits either the operation at an index
 // (the sweeps over every one) or the first operation of a kind on a file (the targeted tests, so that an added query
 // can't move it onto another operation). After each, the device "reboots": the faults clear and swapRecover() runs,
-// as msgsLoad() does at boot. Removing and renaming a file are modelled as atomic.
+// as msgsLoad() does at boot. Removing and renaming a file are modelled as atomic. The boot itself (swapLoad(), which
+// names the file msgsLoad(), prefsLoad() and quickLoad() read) is faulted the same way.
 
 #include <stdio.h>
 #include <string.h>
@@ -21,7 +22,7 @@ static int failures = 0;
     }                                                              \
   } while (0)
 
-// ---- the fake file system: /msgs and /msgs.tmp
+// ---- the fake file system: /msgs and /msgs.tmp (or another file and its temp file: base)
 
 #define MAXLEN 64
 struct FakeFile { bool exists; size_t len; char data[MAXLEN]; };
@@ -47,11 +48,14 @@ static bool tmp_remove_fails = false;   // removing the temp file fails (with an
 static bool write_fails_untouched = false;   // a write fails before it touches the file (it didn't open)
 static bool renames_fail = false;   // every rename fails (a nearly full SPIFFS: one failed rename tends to repeat)
 static bool only_copy_overwritten = false;   // a write changed the temp file while it was the only complete copy
+static Op hit_kind = AT_INDEX;      // the kind of operation the fault hit (AT_INDEX: none yet)
+static const char* base = "/msgs";   // the file the fake holds, with its temp file
 
 static FakeFile* fileAt(const char* path) {
-  if (strcmp(path, "/msgs") == 0) return &main_file;
-  if (strcmp(path, "/msgs.tmp") == 0) return &tmp_file;
-  return NULL;
+  size_t n = strlen(base);
+  if (strcmp(path, base) == 0) return &main_file;
+  if (strncmp(path, base, n) == 0 && strcmp(path + n, ".tmp") == 0) return &tmp_file;
+  return NULL;   // any other name: the test crashes (ASan), as it should
 }
 static bool holds(const FakeFile& f, const char* text) {
   return f.exists && f.len == strlen(text) && memcmp(f.data, text, f.len) == 0;
@@ -68,6 +72,7 @@ static bool hit(int op, Op kind, const char* path) {
                                    : !fault_used && kind == fault_on && strcmp(path, fault_path) == 0 &&
                                          (!fault_after_write || wrote_fault_path);
   if (here) fault_used = true;
+  if (here) hit_kind = kind;
   if (here && fault == CUT) cut_at = op;
   return here;
 }
@@ -128,6 +133,7 @@ static void clearFaults() {
   fault_path = NULL;
   fault_after_write = fault_used = wrote_fault_path = false;
   tmp_remove_fails = write_fails_untouched = renames_fail = false;
+  hit_kind = AT_INDEX;
   ops = 0;
 }
 static void faultAt(Fault f, int op) {   // the fault hits operation number op
@@ -336,6 +342,170 @@ static void testRenameKeepsFailing() {
   CHECK(holds(main_file, NEW) && !tmp_file.exists && !only_copy_overwritten);
 }
 
+// ---- boot: swapLoad() names the file msgsLoad() (prefsLoad(), quickLoad()) reads
+// The message log's records here are 3 bytes and it holds at most 12 of them: OLD and OLDER are 7 records, NEW 12.
+
+#define REC 3
+#define MAX_RECS 12
+static char name[32];
+
+// The boot: what swapLoad() names is read, as msgsLoad() does (whole records, up to MAX_RECS; a missing file reads
+// nothing). Returns what was read into "RAM".
+static long n_loaded;
+static char ram[MAXLEN + 1];
+static void boot() {
+  n_loaded = swapLoad(FS, base, name, sizeof(name));
+  ram[0] = 0;
+  FakeFile* f = fileAt(name);
+  if (n_loaded < 0 || !f->exists) return;
+  size_t len = f->len / REC * REC;
+  if (len > MAX_RECS * REC) len = MAX_RECS * REC;
+  memcpy(ram, f->data, len);
+  ram[len] = 0;
+}
+static bool namedTmp() { return strlen(name) == strlen(base) + 4 && strcmp(name + strlen(base), ".tmp") == 0; }
+
+static void testLoadWhatRecoveryLeaves() {
+  start(OLD_ONLY);
+  boot();
+  CHECK(strcmp(name, "/msgs") == 0 && n_loaded == (long)strlen(OLD) && strcmp(ram, OLD) == 0);
+  start(NOTHING);
+  boot();
+  CHECK(strcmp(name, "/msgs") == 0 && n_loaded == -1 && ram[0] == 0);   // nothing saved yet: nothing to read
+  start(OLD_AND_TORN_TMP);
+  boot();
+  CHECK(strcmp(name, "/msgs") == 0 && strcmp(ram, OLD) == 0 && !tmp_file.exists);   // never the torn temp file
+  start(TMP_ONLY);
+  boot();
+  CHECK(strcmp(name, "/msgs") == 0 && strcmp(ram, OLDER) == 0 && !tmp_file.exists);   // renamed in, then read
+  start(NOTHING);
+  setFile(main_file, "");   // an empty log was saved (every conversation deleted)
+  boot();
+  CHECK(strcmp(name, "/msgs") == 0 && n_loaded == 0);
+  renames_fail = true;      // ... and the same as the only copy, its rename failing
+  setFile(tmp_file, "");
+  main_file.exists = false;
+  boot();
+  CHECK(namedTmp() && n_loaded == 0 && tmp_file.exists);
+}
+
+// The state a save leaves when it removed the old file and its rename failed, and renames keep failing at boot: the
+// temp file is the only complete log. The boot reads it where it is and leaves it alone; the saves that follow write
+// nothing while renames fail (also at the next boot); once one works, the save finishes the swap and then saves the
+// log in RAM, which holds the history it loaded. Before, the boot read the missing /msgs, started with an empty log,
+// and that first save replaced the history with the messages since the boot.
+static void testLoadWhenRenameKeepsFailing() {
+  const char* LATER = "an older complete log, one more";   // the log in RAM: what was loaded, and a new message
+  start(TMP_ONLY);
+  renames_fail = true;
+  boot();
+  CHECK(namedTmp() && n_loaded == (long)strlen(OLDER) && strcmp(ram, OLDER) == 0);
+  CHECK(holds(tmp_file, OLDER) && !main_file.exists);   // read in place: nothing removed, truncated or written
+  char log[MAXLEN + 1];
+  snprintf(log, sizeof(log), "%s%s", ram, LATER + strlen(OLDER));
+  CHECK(!swapSave(FS, "/msgs", log, strlen(log)));      // renames still failing: the save writes nothing
+  CHECK(!only_copy_overwritten && holds(tmp_file, OLDER));
+  clearFaults();
+  renames_fail = true;   // the next boot, renames still failing: the same
+  boot();
+  CHECK(namedTmp() && strcmp(ram, OLDER) == 0 && holds(tmp_file, OLDER) && !main_file.exists);
+  renames_fail = false;   // something else freed space
+  CHECK(swapSave(FS, "/msgs", log, strlen(log)));
+  CHECK(holds(main_file, LATER) && !tmp_file.exists && !only_copy_overwritten);   // the history is kept
+}
+
+// The temp file left by a first save (no /msgs yet) that was cut: torn, the only copy. Recovery renames it in when it
+// can, and the reader takes its whole records; when the rename fails, the boot reads the same records where it is.
+// wholeRecords() says it is not a complete save, unless it was cut at a record boundary (a limit: no format change).
+static void testLoadTornTmpWhenRenameFails() {
+  const int torns[] = { 10, 9, 1, 0 };
+  for (int t : torns) {
+    start(NOTHING);
+    tmp_file.exists = true;
+    tmp_file.len = (size_t)t;
+    memcpy(tmp_file.data, NEW, (size_t)t);
+    renames_fail = true;
+    boot();
+    CHECK(namedTmp() && n_loaded == t);
+    CHECK(strlen(ram) == (size_t)t / REC * REC && strncmp(ram, NEW, strlen(ram)) == 0);   // its whole records
+    CHECK(tmp_file.exists && tmp_file.len == (size_t)t && !main_file.exists);              // untouched
+    CHECK(wholeRecords(n_loaded, REC, MAX_RECS) == (t % REC == 0));
+    CHECK(!swapSave(FS, "/msgs", NEW, strlen(NEW)));
+    CHECK(tmp_file.exists && tmp_file.len == (size_t)t);
+  }
+}
+
+// Both files there: the torn temp file is never read, even when removing it fails (the next save replaces it) or a
+// failed query makes recovery's rename run (it fails: SPIFFS won't rename onto an existing file).
+static void testLoadBothPresent() {
+  start(OLD_AND_TORN_TMP);
+  tmp_remove_fails = true;
+  boot();
+  CHECK(strcmp(name, "/msgs") == 0 && strcmp(ram, OLD) == 0 && holds(main_file, OLD));
+  start(OLD_AND_TORN_TMP);
+  faultOn(FAIL, SIZE, "/msgs");   // recovery's check of /msgs
+  boot();
+  CHECK(fault_used && strcmp(name, "/msgs") == 0 && strcmp(ram, OLD) == 0 && holds(main_file, OLD));
+}
+
+// One failed operation or a power cut anywhere in the boot, for every start state, with renames working or not:
+// nothing complete is lost, a temp file is read only when /msgs is gone, and what is read is the complete copy. The
+// one exception, as before: a failed query of /msgs makes a missing file of it, and the boot reads nothing.
+static void testLoadFaultAnywhere() {
+  const Start starts[] = { OLD_ONLY, NOTHING, OLD_AND_TORN_TMP, TMP_ONLY };
+  const Fault faults[] = { FAIL, CUT };
+  for (int rf = 0; rf < 2; rf++) {
+    for (Start s : starts) {
+      start(s);
+      renames_fail = rf;
+      boot();
+      int n = ops;
+      for (Fault fa : faults) {
+        for (int k = 0; k < n; k++) {
+          start(s);
+          faultAt(fa, k);
+          renames_fail = rf;
+          boot();
+          bool cut = fa == CUT;
+          const char* complete = s == TMP_ONLY ? OLDER : s == NOTHING ? NULL : OLD;
+          if (complete) CHECK(holds(main_file, complete) || holds(tmp_file, complete));   // still on flash
+          if (namedTmp() && n_loaded >= 0 && !cut) CHECK(!main_file.exists);
+          if (!cut && complete) CHECK(strcmp(ram, complete) == 0 || (ram[0] == 0 && hit_kind == SIZE));
+          clearFaults();   // the next boot
+          renames_fail = rf;
+          boot();
+          if (complete) CHECK(strcmp(ram, complete) == 0);
+          if (!complete) CHECK(ram[0] == 0);
+        }
+      }
+    }
+  }
+}
+
+// /prefs and /quick are saved and loaded the same way (store.cpp).
+static void testLoadOtherFile() {
+  base = "/prefs";
+  start(TMP_ONLY);
+  renames_fail = true;
+  boot();
+  CHECK(strcmp(name, "/prefs.tmp") == 0 && strcmp(ram, OLDER) == 0 && holds(tmp_file, OLDER));
+  CHECK(!swapSave(FS, "/prefs", NEW, strlen(NEW)) && holds(tmp_file, OLDER));
+  renames_fail = false;
+  CHECK(swapSave(FS, "/prefs", NEW, strlen(NEW)) && holds(main_file, NEW));
+  base = "/msgs";
+}
+
+static void testWholeRecords() {
+  CHECK(wholeRecords(0, REC, MAX_RECS));
+  CHECK(wholeRecords(REC, REC, MAX_RECS));
+  CHECK(wholeRecords(MAX_RECS * REC, REC, MAX_RECS));
+  CHECK(!wholeRecords(MAX_RECS * REC + REC, REC, MAX_RECS));   // more than a save writes
+  CHECK(!wholeRecords(REC + 1, REC, MAX_RECS));
+  CHECK(!wholeRecords(REC - 1, REC, MAX_RECS));
+  CHECK(!wholeRecords(-1, REC, MAX_RECS));
+  CHECK(wholeRecords(96 * 188, 188, 96) && !wholeRecords(96 * 188 + 1, 188, 96) && !wholeRecords(97 * 188, 188, 96));
+}
+
 int main() {
   testCleanSave();
   testPowerCutAnywhere();
@@ -346,6 +516,13 @@ int main() {
   testRecoveryCut();
   testSaveAfterStoppedSwap();
   testRenameKeepsFailing();
+  testLoadWhatRecoveryLeaves();
+  testLoadWhenRenameKeepsFailing();
+  testLoadTornTmpWhenRenameFails();
+  testLoadBothPresent();
+  testLoadFaultAnywhere();
+  testLoadOtherFile();
+  testWholeRecords();
   if (failures) {
     printf("  %d check(s) failed\n", failures);
     return 1;

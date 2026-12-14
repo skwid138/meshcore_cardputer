@@ -26,3 +26,18 @@ bool swapRecover(const FileOps& fs, const char* path) {
   }
   return fs.rename(tmp, path);   // stopped after removing the old file: the temp file is complete
 }
+
+long swapLoad(const FileOps& fs, const char* path, char* name, size_t size) {
+  swapRecover(fs, path);   // when its rename fails, path is gone and the temp file is the only copy
+  snprintf(name, size, "%s", path);
+  long n = fs.size(name);
+  if (n >= 0) return n;   // also when recovery's rename failed because path is there after all (a failed query)
+  tmpName(name, size, path);
+  n = fs.size(name);
+  if (n < 0) snprintf(name, size, "%s", path);   // neither file: nothing saved yet
+  return n;
+}
+
+bool wholeRecords(long size, size_t rec, size_t max) {
+  return size >= 0 && (size_t)size % rec == 0 && (size_t)size / rec <= max;
+}
