@@ -1,5 +1,6 @@
 #include <SPIFFS.h>
 #include "store.h"
+#include "msg_record.h"
 
 #define LAZY_SAVE_MILLIS  5000
 
@@ -200,11 +201,13 @@ void msgsLoad() {
   recoverFile("/msgs");
   File f = SPIFFS.open("/msgs", "r");
   if (!f) return;
+  int dropped = 0;
   while (msg_count < MSG_LOG_SIZE && f.read((uint8_t*)&msgs[msg_count], sizeof(Msg)) == sizeof(Msg)) {
-    Msg& m = msgs[msg_count++];
-    if (m.status == ST_SENDING) m.status = ST_FAILED;   // retries don't survive a reboot
+    if (msgLoaded(msgs[msg_count])) msg_count++;   // a damaged record is made safe, or dropped (msg_record.h)
+    else dropped++;
   }
   f.close();
+  if (dropped) Serial.printf("msgs: %d damaged records dropped\n", dropped);
 }
 
 static void msgsSave() {
