@@ -138,8 +138,8 @@ bool CardputerSensors::setSettingValue(const char* name, const char* value) {
   return true;
 }
 
-// MeshCore's CLI (the phone app's command line, a contact allowed remote CLI, the rescue CLI) asks the board before
-// its own commands: save the message log before its "reboot" (reboot_save.h). Nothing is handled here.
+// MeshCore's CLI (the phone app's command line, a contact allowed remote CLI) asks the board before its own commands:
+// save the message log before its "reboot" (reboot_save.h). Nothing is handled here.
 bool CardputerBoard::handleCommand(const char* command, uint32_t, char*) {
   if (rebootCommand(command)) storeFlush();
   return false;

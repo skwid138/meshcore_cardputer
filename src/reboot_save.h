@@ -4,8 +4,9 @@
 // pinned MeshCore):
 //   - the phone app's reboot command (handleCmdFrame, CMD_REBOOT: the engine saves its own pending contacts, then
 //     board.reboot()). It is seen on the engine's link to the app (RebootSaveLink below).
-//   - the CLI command "reboot" (handleCommand), from the app's command line (CMD_RUN_CLI_COMMAND), a contact allowed
-//     remote CLI, or the rescue CLI. The engine asks the board's CLI hook (MainBoard::handleCommand) first.
+//   - the CLI command "reboot" (handleCommand), from the app's command line (CMD_RUN_CLI_COMMAND) or a contact allowed
+//     remote CLI. The engine asks the board's CLI hook (MainBoard::handleCommand) first. (Its rescue CLI would go
+//     through the same hook, but only MeshCore's own UITask enters it, which this firmware doesn't build.)
 // The factory reset is left alone: the engine erases the data partition and then reboots, and a save in between
 // would write the message history back. No Arduino here, so it is tested on the host (test/host).
 
