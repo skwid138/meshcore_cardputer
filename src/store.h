@@ -81,7 +81,7 @@ void msgsChanged();         // schedule a lazy save
 void msgsLoad();
 
 void storeLoop();           // performs lazy saves
-void storeFlush();          // saves anything pending now (before power off)
+void storeFlush();          // saves anything pending now, once (power off); msgsSaveState().unsaved after: it didn't
 const LazySave& msgsSaveState();   // the log's save counts (the serial health line)
 const char* msgsFileFlags();   // what the boot found that no save has cleared yet, for the health line: "" when the
                                // log came whole from /msgs (file_swap.h swapFlags)

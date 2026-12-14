@@ -229,9 +229,25 @@ static void deepSleep() {
 // device's own power off instead, with its screen and the save first. It doesn't return, as the engine expects.
 void CardputerBoard::powerOff() { powerOffScreen(false); }
 
-void powerOff() {
+// First, while the screen says "Powering off": stop the logger and save the message log, once (powerOff() asks again,
+// for the stops at boot that power off without the screen: before the log is loaded nothing is unsaved, so they
+// write nothing). False when changes are still unsaved (the save failed, or was refused because the boot kept the
+// log's file as it found it: store.h msgsFileFlags()); they are lost when the power goes, and the screen says so.
+// The power off goes on: the user asked for it, or the battery is empty, and what makes a save fail here (a full
+// flash, a rename that keeps failing) mostly lasts, so stopping would only put off the same loss.
+static bool off_save_done = false, off_saved = false;
+bool powerOffSave() {
+  if (off_save_done) return off_saved;
+  off_save_done = true;
   wdStop();
   storeFlush();
+  off_saved = !msgsSaveState().unsaved;   // only a completed save clears it (lazy_save.h)
+  if (Serial) Serial.println(off_saved ? "power off: msgs on flash" : "power off: msgs NOT saved");
+  return off_saved;
+}
+
+void powerOff() {
+  powerOffSave();
   if (radio_ok) radio.sleep(false);       // cold sleep, TCXO off
   digitalWrite(P_LORA_NSS, HIGH);         // keep the radio deselected while the ESP32 sleeps
   rtc_gpio_hold_en((gpio_num_t)P_LORA_NSS);
