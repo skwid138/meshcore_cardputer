@@ -220,6 +220,8 @@ void storeLoop() {
   if (lazyDue(msgs_save, millis())) msgsSave();
 }
 
+const LazySave& msgsSaveState() { return msgs_save; }
+
 void storeFlush() {
   if (msgs_save.unsaved) msgsSave();   // at once, even while a failed save waits for its retry
 }

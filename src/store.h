@@ -4,6 +4,7 @@
 
 #include <Arduino.h>
 #include <helpers/BaseChatMesh.h>
+#include "lazy_save.h"
 
 #define PREFS_VERSION   1
 #define REGION_CUSTOM   0xFF
@@ -81,4 +82,5 @@ void msgsLoad();
 
 void storeLoop();           // performs lazy saves
 void storeFlush();          // saves anything pending now (before power off)
+const LazySave& msgsSaveState();   // the log's save counts (the serial health line)
 void storeWipe();           // factory reset
