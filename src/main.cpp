@@ -202,7 +202,7 @@ static void gpsLoop() {
   }
 }
 
-// ---- power off (G0 held 3 s, or an empty battery) ----
+// ---- power off (G0 held 3 s, an empty battery, or MeshCore's CLI "poweroff" / "shutdown") ----
 // Deep sleep with everything else off; G0 turns it back on (a normal boot; the clock survives). The GPS can't be
 // switched off, only put in standby for up to 6 h, so a timer wakes the ESP32 just after it, sends it back to sleep
 // and goes straight back to deep sleep.
@@ -223,6 +223,11 @@ static void deepSleep() {
   esp_sleep_enable_timer_wakeup((GPS_CLOCK_SECS + 60) * 1000000ULL);   // just after the GPS wakes itself
   esp_deep_sleep_start();
 }
+
+// MeshCore's CLI (the phone app's command line, a contact allowed remote CLI) powers off through the board. Its
+// ESP32Board::powerOff() went straight to deep sleep: no save, the GPS not put in standby, no G0 wake-up. This is the
+// device's own power off instead, with its screen and the save first. It doesn't return, as the engine expects.
+void CardputerBoard::powerOff() { powerOffScreen(false); }
 
 void powerOff() {
   wdStop();

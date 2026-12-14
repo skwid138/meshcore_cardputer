@@ -12,6 +12,7 @@
 class CardputerBoard : public ESP32Board {
 public:
   void begin();   // M5Cardputer (display, keyboard) + Cap LoRa RF switch
+  void powerOff() override;   // main.cpp: MeshCore's CLI "poweroff" runs the device's own power off
   const char* getManufacturerName() const override { return "M5Stack Cardputer-Adv"; }
   uint8_t battPercent();
 };
