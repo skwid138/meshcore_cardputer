@@ -64,7 +64,8 @@ static size_t drawn(const Msg& m) {
 
 // ---- tests
 
-// Every record this firmware writes loads byte for byte unchanged, except a DM retry in progress, which fails.
+// Every record this firmware writes loads byte for byte unchanged, except a DM retry in progress, which fails. A
+// received record is always ST_RECV (testReceivedIsReceived).
 static void testValidRecordsUnchanged() {
   const uint8_t convs[] = { CONV_DM, CONV_CHANNEL };
   const uint8_t outs[] = { 0, 1, 2 };   // 2: sent by the phone app (fork #82); v0.5.0 reads it as "sent by us"
@@ -76,6 +77,7 @@ static void testValidRecordsUnchanged() {
     for (uint8_t out : outs)
       for (uint8_t status = ST_RECV; status <= ST_FAILED; status++)
         for (const char* text : texts) {
+          if (out == 0 && status != ST_RECV) continue;   // no release writes a received record with a send status
           uint8_t rec[REC_LEN];
           fixtureRecord(rec, { conv0, out, status, 3, 1, text });
           bool kept;
@@ -123,7 +125,28 @@ static void testUnknownStatus() {
   }
 }
 
-// A conversation type that is neither a DM nor a channel: no screen can show it, so it is dropped.
+// A received record with any status but ST_RECV (only our own messages have a send status, and no release writes
+// one on a received record) loads as received: it never shows as a failed or pending send.
+static void testReceivedIsReceived() {
+  const uint8_t convs[] = { CONV_DM, CONV_CHANNEL };
+  const uint8_t statuses[] = { ST_SENDING, ST_SENT, ST_ACKED, ST_FAILED, ST_FAILED + 1, 0xFF };
+  for (uint8_t conv0 : convs) {
+    for (uint8_t status : statuses) {
+      uint8_t rec[REC_LEN];
+      fixtureRecord(rec, { conv0, 0, status, 2, 1, "from someone" });
+      bool kept;
+      Msg* m = loadAlone(rec, &kept);
+      CHECK(kept);
+      CHECK(m->status == ST_RECV);
+      rec[AT_STATUS] = ST_RECV;
+      CHECK(memcmp(m, rec, REC_LEN) == 0);   // nothing else changed
+      free(m);
+    }
+  }
+}
+
+// A conversation type that is neither a DM nor a channel: no release writes one (the inbox listed it as an unknown
+// contact), so it is dropped.
 static void testUnknownConversation() {
   const uint8_t bad[] = { 0, 3, 4, 0x7F, 0xFF };
   for (uint8_t conv0 : bad) {
@@ -189,6 +212,7 @@ int main() {
   testValidRecordsUnchanged();
   testUnterminatedText();
   testUnknownStatus();
+  testReceivedIsReceived();
   testUnknownConversation();
   testBlankRecords();
   testAllFieldsDamaged();

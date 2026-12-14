@@ -8,6 +8,7 @@
 
 // Makes a record read from /msgs safe to use; a valid one keeps every byte but one: a retry in progress becomes
 // ST_FAILED (retries don't survive a reboot). A damaged one has its text end at the record's last byte at the
-// latest, and an unknown status becomes ST_FAILED if we sent it, ST_RECV if we received it.
+// latest; a received one is always ST_RECV (it never shows as a send), and one we sent with an unknown status
+// becomes ST_FAILED.
 // False: drop it, its conversation is neither a DM nor a channel.
 bool msgLoaded(Msg& m);
