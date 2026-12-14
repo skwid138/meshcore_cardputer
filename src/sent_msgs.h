@@ -10,8 +10,15 @@
 // An expected ACK is kept this long after its attempt went out (millis()), then matches nothing. MeshCore waits
 // 500 ms + 16 x the packet's airtime for a flood attempt's ACK (MyMesh.cpp calcFloodTimeoutMillisFor): about a minute
 // for a long DM at the slowest preset here (SF11, 125 kHz), about 4 minutes at SF12, 62.5 kHz. An ACK later than this
-// is dropped, and an entry no longer waits for one indefinitely. (Narrower bandwidths, which the app can set, make an
-// attempt wait longer than this: their late ACKs are dropped too.)
+// is dropped, and an entry no longer waits for one indefinitely. One fixed value has two consequences (an owner
+// decision; the alternative is at least each attempt's own timeout):
+// - An attempt can wait longer than this: a flood one at bandwidths narrower than the presets (the app can set them),
+//   a direct one on a long path, as it waits 500 ms + (6 x airtime + 250 ms) x (hops + 1) (calcDirectTimeoutMillisFor;
+//   from about 7 hops at SF12, 62.5 kHz, estimated). Its ACK is then dropped while the DM still waits for it: one
+//   typed here is retried although it was delivered, and can end [x].
+// - The engine's own table of an app DM's ACKs has no lifetime (MyMesh.cpp expected_ack_table): it still tells the
+//   app of a late ACK, so the app can show a DM delivered that this log doesn't mark [ok]. (Likewise for an
+//   ambiguous ACK: the engine confirms its first match, this log marks neither.)
 #define ACK_LIFETIME_MS  600000UL
 #define ECHO_HASH_LEN  8    // MeshCore's MAX_HASH_SIZE: a packet hash, the same at every hop
 
