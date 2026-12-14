@@ -6,6 +6,7 @@
 #include <helpers/MultiSerialInterface.h>
 #include <helpers/esp32/SerialBLEInterface.h>
 #include "target.h"
+#include "companion_gate.h"
 #include "chat_client.h"
 #include "ui.h"
 #include "wardrive.h"
@@ -21,6 +22,23 @@ SerialBLEInterface bluetooth_interface;
 
 bool radio_ok = false;
 uint32_t loop_max_ms = 0;
+
+// The phone app's link as the engine sees it. Without a radio, a command that would transmit is answered here with
+// the protocol's error reply and never reaches the engine (companion_gate.h); everything else passes untouched.
+class RadioGateSerial : public BaseSerialInterface {
+  BaseSerialInterface& link;
+public:
+  explicit RadioGateSerial(BaseSerialInterface& link) : link(link) { }
+  void enable() override { link.enable(); }
+  void disable() override { link.disable(); }
+  bool isEnabled() const override { return link.isEnabled(); }
+  bool isConnected() const override { return link.isConnected(); }
+  void loop() override { link.loop(); }
+  bool isWriteBusy() const override { return link.isWriteBusy(); }
+  size_t writeFrame(const uint8_t src[], size_t len) override { return link.writeFrame(src, len); }
+  size_t checkRecvFrame(uint8_t dest[]) override { return gateRecvFrame(link, radio_status.ready(), dest); }
+};
+static RadioGateSerial app_link(interface_manager);
 
 // Before v0.3 our own files held the node settings, contacts and channels: copy them over once.
 static void migrateOldData() {
@@ -280,7 +298,7 @@ void setup() {
   else the_mesh.setBLEPin(client.node().ble_pin);
   bluetooth_interface.begin(BLE_NAME_PREFIX, client.node().node_name, the_mesh.getBLEPin());
   interface_manager.addInterface(InterfaceType::Bluetooth, &bluetooth_interface);
-  the_mesh.startInterface(interface_manager);
+  the_mesh.startInterface(app_link);
   bluetoothApply();
   the_mesh.setListener(&client);
 
@@ -291,8 +309,10 @@ void setup() {
 
 void loop() {
   uint32_t loop_start = millis();
-  // Nothing is received or transmitted until onboarding has picked a legal region.
-  if (radio_ok && prefs.onboarded) {
+  // Nothing is received or transmitted until onboarding has picked a legal region. Without a radio the engine
+  // still runs, for the phone app and the device's own data; nothing can transmit: the radio wrapper refuses every
+  // send (target.cpp), the app's link refuses commands that would (app_link), and so does the chat client.
+  if (prefs.onboarded) {
     the_mesh.loop();
     interface_manager.loop();
     client.loop();
