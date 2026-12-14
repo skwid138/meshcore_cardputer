@@ -327,7 +327,7 @@ void ChatClient::sendDMAttempt(Msg& m, ContactInfo& to) {
     m.deadline = millis() + est_timeout;
     if (Serial) Serial.printf("DM attempt %d %s, expect ack %08x, timeout %u ms\n", m.attempt,
                               rc == MSG_SEND_SENT_FLOOD ? "flood" : "direct", (unsigned)m.ack, (unsigned)est_timeout);
-    expectAck(sent, m, millis());
+    expectAck(sent, m, millis(), est_timeout);
   }
   msgsChanged();
 }

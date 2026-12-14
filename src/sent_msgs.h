@@ -7,19 +7,22 @@
 // ---- outgoing records: DM ACKs and channel repeats
 
 #define MAX_SENT_ACKS  16   // expected ACKs of recent DM attempts (each attempt has its own)
-// An expected ACK is kept this long after its attempt went out (millis()), then matches nothing. MeshCore waits
-// 500 ms + 16 x the packet's airtime for a flood attempt's ACK (MyMesh.cpp calcFloodTimeoutMillisFor): about a minute
-// for a long DM at the slowest preset here (SF11, 125 kHz), about 4 minutes at SF12, 62.5 kHz. An ACK later than this
-// is dropped, and an entry no longer waits for one indefinitely. One fixed value has two consequences (an owner
-// decision; the alternative is at least each attempt's own timeout):
-// - An attempt can wait longer than this: a flood one at bandwidths narrower than the presets (the app can set them),
-//   a direct one on a long path, as it waits 500 ms + (6 x airtime + 250 ms) x (hops + 1) (calcDirectTimeoutMillisFor;
-//   from about 7 hops at SF12, 62.5 kHz, estimated). Its ACK is then dropped while the DM still waits for it: one
-//   typed here is retried although it was delivered, and can end [x].
-// - The engine's own table of an app DM's ACKs has no lifetime (MyMesh.cpp expected_ack_table): it still tells the
-//   app of a late ACK, so the app can show a DM delivered that this log doesn't mark [ok]. (Likewise for an
-//   ambiguous ACK: the engine confirms its first match, this log marks neither.)
-#define ACK_LIFETIME_MS  600000UL
+// An expected ACK is kept for a lifetime that follows its attempt (ackLifetime), from when the attempt went out
+// (millis()); then it matches nothing. MeshCore estimates how long an attempt waits for its ACK (sendMessage's
+// est_timeout, which the app gets in RESP_CODE_SENT): 500 ms + 16 x the packet's airtime for a flood attempt, and
+// 500 ms + (6 x airtime + 250 ms) x (hops + 1) for a direct one (MyMesh.cpp calcFloodTimeoutMillisFor,
+// calcDirectTimeoutMillisFor). An entry is kept twice that: the wait, then as long again for a late ACK (delays on air
+// come in airtimes, as the estimate does: packets queued ahead, repeaters' retransmit delays). Bounded:
+// - at least ACK_LIFETIME_MS, so a late ACK still counts at the presets: a flood attempt there waits about a minute
+//   (a long DM at SF11, 125 kHz), and every attempt that waits up to 5 minutes gets this;
+// - at most ACK_LIFETIME_MAX_MS, which keeps the expiry window (timeLeft) far below 2^31 ms. That is longer than any
+//   attempt the engine can make waits (about 20 hours: a direct one over 63 hops at SF12, 7 kHz, CR 4/8, estimated),
+//   so an attempt never loses its entry while it still waits; past 12 hours of wait the late-ACK margin is cut.
+// An ACK later than that is dropped. The engine's own table of an app DM's ACKs has no lifetime (MyMesh.cpp
+// expected_ack_table): it still tells the app of a later ACK, so the app can show a DM delivered that this log doesn't
+// mark [ok]. (Likewise for an ambiguous ACK: the engine confirms its first match, this log marks neither.)
+#define ACK_LIFETIME_MS      600000UL     // 10 minutes
+#define ACK_LIFETIME_MAX_MS  86400000UL   // 24 hours
 #define ECHO_HASH_LEN  8    // MeshCore's MAX_HASH_SIZE: a packet hash, the same at every hop
 
 // A message is known by its conversation, sender timestamp and text: one second can carry several messages. The text
@@ -28,7 +31,7 @@
 // newer one. Accepted: about 2^-32 per such pair (logAppSend still compares the app's texts in full).
 struct SentAck {
   uint32_t ack, sender_ts, text_hash;
-  uint32_t expires;          // millis(): ACK_LIFETIME_MS after the attempt went out
+  uint32_t expires;          // millis(): its lifetime after the attempt went out (the latest such, of its attempts)
   uint8_t  conv[CONV_ID_LEN];
   bool     ambiguous;        // another message expected the same ACK value while this one was kept
 };
@@ -47,7 +50,9 @@ struct SentState {
 
 uint32_t msgTextHash(const Msg& m);
 Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash);   // newest outgoing record, or NULL
-void expectAck(SentState& st, const Msg& m, uint32_t ms);   // a DM attempt went out at ms: m.ack is the ACK it expects
+uint32_t ackLifetime(uint32_t timeout);   // how long an attempt's entry is kept: timeout = its est_timeout (ms)
+// A DM attempt went out at ms: m.ack is the ACK it expects, timeout how long it waits for it (est_timeout)
+void expectAck(SentState& st, const Msg& m, uint32_t ms, uint32_t timeout);
 bool ackRecv(SentState& st, uint32_t ack, uint32_t ms);     // true = one we expected: its message is ACKed (if logged)
 void ackExpire(SentState& st, uint32_t ms);   // frees expired entries (ChatClient::loop, every pass)
 void echoArm(SentState& st, const Msg* m);       // a channel message was just queued to send (NULL: one not logged)
@@ -89,6 +94,7 @@ struct AppSend {             // a text message the engine accepted from the app
   uint8_t  key[APP_KEY_LEN]; // DM: the recipient's public key prefix
   uint32_t sender_ts;        // the app's timestamp (it goes on air)
   uint32_t ack;              // DM: the ACK the engine expects
+  uint32_t timeout;          // DM: how long the engine reckons the attempt waits for it (est_timeout, ms)
   const uint8_t* text;       // in the command, which is not NUL-terminated; valid until the next command is read
   size_t   text_len;         // DM: up to the first NUL, as much as the engine sends
 };

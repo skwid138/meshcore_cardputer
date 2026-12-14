@@ -24,18 +24,26 @@ Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash) {
   return NULL;
 }
 
-// The time an entry has left: up to ACK_LIFETIME_MS (its attempt just went out), 0 once it has expired. It is the
-// unsigned distance from now to its expiry, right across millis()'s wrap; one beyond the lifetime means it expired,
-// however long ago (a signed comparison made an entry live again 2^31 ms after it expired). ms never goes back: every
-// caller passes millis() in the loop task.
+// Twice the attempt's wait, within [ACK_LIFETIME_MS, ACK_LIFETIME_MAX_MS] (sent_msgs.h). Any timeout: one whose double
+// would pass the bound (or wrap in 32 bits) gets the bound.
+uint32_t ackLifetime(uint32_t timeout) {
+  if (timeout >= ACK_LIFETIME_MAX_MS / 2) return ACK_LIFETIME_MAX_MS;
+  uint32_t life = 2 * timeout;
+  return life > ACK_LIFETIME_MS ? life : ACK_LIFETIME_MS;
+}
+
+// The time an entry has left: up to its lifetime (its attempt just went out), 0 once it has expired. It is the
+// unsigned distance from now to its expiry, right across millis()'s wrap; one beyond the longest lifetime means it
+// expired, however long ago (a signed comparison made an entry live again 2^31 ms after it expired). ms never goes
+// back: every caller passes millis() in the loop task.
 static uint32_t timeLeft(const SentAck& sa, uint32_t ms) {
   uint32_t left = sa.expires - ms;
-  return sa.ack != 0 && left <= ACK_LIFETIME_MS ? left : 0;
+  return sa.ack != 0 && left <= ACK_LIFETIME_MAX_MS ? left : 0;
 }
 
 // An expired entry is freed, so nothing matches it later: the window above alone would see an entry left alone for
-// 2^32 ms (49.7 days) as live again for a lifetime. Every use of the table frees them first, and ChatClient::loop
-// calls this on every pass, so an entry never stays that long.
+// 2^32 ms less the longest lifetime (48.7 days) as live again. Every use of the table frees them first, and
+// ChatClient::loop calls this on every pass, so an entry never stays that long.
 void ackExpire(SentState& st, uint32_t ms) {
   for (int a = 0; a < MAX_SENT_ACKS; a++) {
     if (timeLeft(st.acks[a], ms) == 0) st.acks[a].ack = 0;
@@ -47,19 +55,21 @@ static bool sameMessage(const SentAck& a, const SentAck& b) {
 }
 
 // Attempts 4 and up expect the same ACKs as 0-3 (MeshCore hashes attempt & 3; the app makes up to 8): one entry each,
-// kept for the lifetime from its latest attempt. A new entry takes a free one (expired ones are freed first), else
-// the one with the least time left.
+// kept until the latest end of its attempts' lifetimes (a short attempt doesn't cut a long one's wait). A new entry
+// takes a free one (expired ones are freed first), else the one with the least time left: the one nearest its end,
+// which with lifetimes of their own need not be the oldest.
 // An ACK doesn't say who sent it, and its value doesn't depend on the recipient: the same text sent to two contacts
 // in the same second expects the same ACK from both. That is seen here, when the second entry is made, and both are
 // marked ambiguous for as long as they are kept, so it still holds once one of them has been overwritten.
-void expectAck(SentState& st, const Msg& m, uint32_t ms) {
+void expectAck(SentState& st, const Msg& m, uint32_t ms, uint32_t timeout) {
   if (m.ack == 0) return;   // 0 marks a free entry
   ackExpire(st, ms);   // from here, an entry is kept (live) or free
+  uint32_t life = ackLifetime(timeout);
   SentAck e = {};
   e.ack = m.ack;
   e.sender_ts = m.sender_ts;
   e.text_hash = msgTextHash(m);
-  e.expires = ms + ACK_LIFETIME_MS;
+  e.expires = ms + life;
   memcpy(e.conv, m.conv, CONV_ID_LEN);
   int slot = -1;
   for (int a = 0; a < MAX_SENT_ACKS; a++) {
@@ -67,10 +77,10 @@ void expectAck(SentState& st, const Msg& m, uint32_t ms) {
     if (sa.ack == 0) {
       if (slot < 0 || st.acks[slot].ack != 0) slot = a;   // the first free one
     } else if (sa.ack == e.ack && sameMessage(sa, e)) {
-      sa.expires = e.expires;   // the same attempt again
+      if (timeLeft(sa, ms) < life) sa.expires = e.expires;   // the same attempt again: kept for the longer wait
       return;
     } else if (slot < 0 || (st.acks[slot].ack != 0 && timeLeft(sa, ms) < timeLeft(st.acks[slot], ms))) {
-      slot = a;   // the oldest so far
+      slot = a;   // the least time left so far
     }
   }
   for (int a = 0; a < MAX_SENT_ACKS; a++) {   // kept entries only: an expired one counts for nothing
@@ -197,6 +207,7 @@ bool appReply(AppCmd& c, const uint8_t* frame, size_t len, AppSend& s) {
     s.attempt = cmd[2];
     memcpy(s.key, &cmd[7], APP_KEY_LEN);
     s.ack = le32(&frame[2]);
+    s.timeout = le32(&frame[6]);
     s.text = &cmd[APP_DM_TEXT];
     const uint8_t* nul = (const uint8_t*)memchr(s.text, 0, n - APP_DM_TEXT);   // the engine sends up to here
     s.text_len = nul ? (size_t)(nul - s.text) : n - APP_DM_TEXT;
@@ -260,7 +271,7 @@ Msg* logAppSend(SentState& st, const AppSend& s, const uint8_t chan_conv[], cons
     }
     memcpy(m->text, text, strlen(text) + 1);
   }
-  if (s.dm) expectAck(st, *m, ms);
+  if (s.dm) expectAck(st, *m, ms, s.timeout);
   else echoArm(st, m);
   return m;
 }

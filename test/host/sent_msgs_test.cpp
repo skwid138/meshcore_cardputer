@@ -55,9 +55,14 @@ static uint32_t fakeAck(uint32_t ts, uint8_t attempt, const char* text) {
 }
 
 static uint32_t clock_ms;   // millis(): the ACK table's clock
+// How long the next DM attempt waits for its ACK, as MeshCore estimates it (sendMessage's est_timeout). The default
+// is a flood attempt at a fast preset: below ACK_LIFETIME_MS / 2, so its entry gets the floor, ACK_LIFETIME_MS.
+#define FAST_TIMEOUT_MS 12000
+static uint32_t timeout_ms;
 
 static void resetLog() {
   clock_ms = 1000;
+  timeout_ms = FAST_TIMEOUT_MS;
   msg_count = 0;
   saves_requested = 0;
   msg_seq = msg_added = 0;
@@ -96,14 +101,14 @@ static Msg* keyboardDM(SentState& st, int to, uint32_t ts, const char* text) {
   m->ack = fakeAck(ts, 0, text);
   m->status = ST_SENDING;
   m->deadline = 5000;
-  expectAck(st, *m, clock_ms);
+  expectAck(st, *m, clock_ms, timeout_ms);
   return m;
 }
 
 static void retry(SentState& st, Msg* m) {   // ChatClient::checkDMRetries: the next attempt expects its own ACK
   m->attempt++;
   m->ack = fakeAck(m->sender_ts, m->attempt, m->text);
-  expectAck(st, *m, clock_ms);
+  expectAck(st, *m, clock_ms, timeout_ms);
 }
 
 // ChatClient::sendChannel: the engine's "<name>: <text>"
@@ -139,7 +144,7 @@ static void testKeyboardAcks() {
   Msg* z = keyboardDM(st, 1, 1800000009, "no ack");
   z->ack = 0;
   int before = liveEntries(st);
-  expectAck(st, *z, clock_ms);
+  expectAck(st, *z, clock_ms, timeout_ms);
   CHECK(liveEntries(st) == before);   // ACK 0 takes no entry
   Msg* again = keyboardDM(st, 1, 1800000000, "typed");
   Msg* in = msgAdd();   // a received message with the same conversation, second and text is never ours
@@ -186,13 +191,13 @@ static void testSameSecond() {
   Msg* g = msgAdd();
   *g = *f;
   g->sender_ts = 1800000081;
-  expectAck(st, *g, clock_ms);
+  expectAck(st, *g, clock_ms, timeout_ms);
   CHECK(ackRecv(st, f->ack, clock_ms) && f->status == ST_SENDING && g->status == ST_SENDING);
   Msg* x = keyboardDM(st, 0, 1800000090, "one text");
   Msg* y = msgAdd();
   *y = *x;
   snprintf(y->text, sizeof(y->text), "another text");
-  expectAck(st, *y, clock_ms);
+  expectAck(st, *y, clock_ms, timeout_ms);
   CHECK(ackRecv(st, x->ack, clock_ms) && x->status == ST_SENDING && y->status == ST_SENDING);
 }
 
@@ -250,7 +255,7 @@ static void testAmbiguityKeptByEither() {
   clock_ms += 1000;
   Msg* f = keyboardDM(st, 1, 1800000070, "same to both");
   clock_ms += 1000;
-  expectAck(st, *e, clock_ms);   // e's attempt again: its entry is now the newer one
+  expectAck(st, *e, clock_ms, timeout_ms);   // e's attempt again: its entry is now the newer one
   for (int i = 0; i < MAX_SENT_ACKS - 1; i++) {   // f's entry, now the oldest, is overwritten
     clock_ms += 1000;
     keyboardDM(st, 2, 1800000100 + i, "later");
@@ -274,7 +279,7 @@ static void testFullTableOverwritesOldest() {
   none->out = 1;
   none->sender_ts = 1800000100;
   none->status = ST_SENDING;
-  expectAck(st, *none, clock_ms);   // expects nothing: takes no entry, even from a full table
+  expectAck(st, *none, clock_ms, timeout_ms);   // expects nothing: takes no entry, even from a full table
   CHECK(liveEntries(st) == MAX_SENT_ACKS);
   CHECK(!ackRecv(st, m[0]->ack, clock_ms));   // the oldest was overwritten
   for (int i = 1; i <= MAX_SENT_ACKS; i++) CHECK(ackRecv(st, m[i]->ack, clock_ms));
@@ -294,8 +299,9 @@ static void testAmbiguousWhenOverwriting() {
   CHECK(ackRecv(st, f->ack, clock_ms) && e->status == ST_SENDING && f->status == ST_SENDING);
 }
 
-// An entry is kept ACK_LIFETIME_MS after its attempt went out, then matches nothing: a stale entry can't mark a
-// message long after it was sent (by a late copy or another node's ACK with the same value).
+// An entry of an attempt that waits up to 5 minutes (all of these) is kept ACK_LIFETIME_MS after the attempt went
+// out, then matches nothing: a stale entry can't mark a message long after it was sent (by a late copy or another
+// node's ACK with the same value).
 static void testAckExpires() {
   resetLog();
   SentState st = {};
@@ -350,70 +356,89 @@ static void testExpiredEntriesReusedFirst() {
   CHECK(liveEntries(st) == MAX_SENT_ACKS / 2 + 1 && ackRecv(st, x->ack, clock_ms));
 }
 
+// The wrap and long-uptime probes below run with an entry of the shortest lifetime (the floor) and of the longest
+// (an attempt that waits as long as the bound allows).
+static const uint32_t PROBE_TIMEOUTS[] = { FAST_TIMEOUT_MS, ACK_LIFETIME_MAX_MS / 2 };
+
 // millis() wraps every 49.7 days: an entry made just before is kept its lifetime and no longer.
 static void testLifetimeAcrossWrap() {
-  resetLog();
-  clock_ms = 0xFFFFFFFFu - 1000;
-  SentState st = {};
-  Msg* m = keyboardDM(st, 0, 1800000000, "wraps");
-  Msg* n = keyboardDM(st, 1, 1800000001, "wraps too");
-  clock_ms += ACK_LIFETIME_MS - 1;
-  CHECK(ackRecv(st, m->ack, clock_ms));
-  clock_ms += 1;
-  CHECK(!ackRecv(st, n->ack, clock_ms));
+  for (uint32_t t : PROBE_TIMEOUTS) {
+    resetLog();
+    timeout_ms = t;
+    uint32_t life = ackLifetime(t);
+    clock_ms = 0xFFFFFFFFu - 1000;
+    SentState st = {};
+    Msg* m = keyboardDM(st, 0, 1800000000, "wraps");
+    Msg* n = keyboardDM(st, 1, 1800000001, "wraps too");
+    clock_ms += life - 1;
+    CHECK(ackRecv(st, m->ack, clock_ms));
+    clock_ms += 1;
+    CHECK(!ackRecv(st, n->ack, clock_ms));
+  }
 }
 
 // An entry left alone after it expired stays expired, however long the uptime: with a signed comparison it matched
 // again 2^31 ms (24.9 days) after expiry, and a DM given up long before showed [ok].
 static void testExpiredStaysExpired() {
-  resetLog();
-  SentState st = {};
-  Msg* m = keyboardDM(st, 0, 1800000000, "given up");
-  m->status = ST_FAILED;
-  idle(ACK_LIFETIME_MS);
-  CHECK(!ackRecv(st, 0x12345678, clock_ms));   // some other ACK heard: nothing matches
-  idle(0x80000000u);   // 24.9 days later, nothing sent in between
-  CHECK(liveEntries(st) == 0);
-  CHECK(!ackRecv(st, m->ack, clock_ms) && m->status == ST_FAILED);
+  for (uint32_t t : PROBE_TIMEOUTS) {
+    resetLog();
+    timeout_ms = t;
+    SentState st = {};
+    Msg* m = keyboardDM(st, 0, 1800000000, "given up");
+    m->status = ST_FAILED;
+    idle(ackLifetime(t));
+    CHECK(!ackRecv(st, 0x12345678, clock_ms));   // some other ACK heard: nothing matches
+    idle(0x80000000u);   // 24.9 days later, nothing sent in between
+    CHECK(liveEntries(st) == 0);
+    CHECK(!ackRecv(st, m->ack, clock_ms) && m->status == ST_FAILED);
+  }
 }
 
 // The same after a long idle with a full table: the stale entries are free, so two new DMs both keep their entries
 // (with a signed comparison the 15 stale ones looked live and newer, and the second DM overwrote the first's entry).
 static void testLongIdleKeepsNewEntries() {
-  resetLog();
-  SentState st = {};
-  Msg* old[MAX_SENT_ACKS];
-  for (int i = 0; i < MAX_SENT_ACKS; i++) {
-    char t[16];
-    snprintf(t, sizeof(t), "old %d", i);
-    old[i] = keyboardDM(st, 1, 1800000000 + i, t);
+  for (uint32_t t : PROBE_TIMEOUTS) {
+    resetLog();
+    timeout_ms = t;
+    SentState st = {};
+    Msg* old[MAX_SENT_ACKS];
+    for (int i = 0; i < MAX_SENT_ACKS; i++) {
+      char text[16];
+      snprintf(text, sizeof(text), "old %d", i);
+      old[i] = keyboardDM(st, 1, 1800000000 + i, text);
+    }
+    CHECK(ackRecv(st, old[0]->ack, clock_ms));   // one delivered: its entry is free
+    idle(0x80000000ull + ackLifetime(t) + 5000);  // the other 15 expired 24.9 days ago
+    timeout_ms = FAST_TIMEOUT_MS;
+    Msg* a = keyboardDM(st, 2, 1900000000, "to one contact");
+    idle(2000);
+    Msg* b = keyboardDM(st, 3, 1900000002, "to another");
+    CHECK(ackRecv(st, a->ack, clock_ms) && a->status == ST_ACKED);
+    CHECK(ackRecv(st, b->ack, clock_ms) && b->status == ST_ACKED);
+    for (int i = 1; i < MAX_SENT_ACKS; i++) CHECK(!ackRecv(st, old[i]->ack, clock_ms));
   }
-  CHECK(ackRecv(st, old[0]->ack, clock_ms));   // one delivered: its entry is free
-  idle(0x80000000u + ACK_LIFETIME_MS + 5000);  // the other 15 expired 24.9 days ago
-  Msg* a = keyboardDM(st, 2, 1900000000, "to one contact");
-  idle(2000);
-  Msg* b = keyboardDM(st, 3, 1900000002, "to another");
-  CHECK(ackRecv(st, a->ack, clock_ms) && a->status == ST_ACKED);
-  CHECK(ackRecv(st, b->ack, clock_ms) && b->status == ST_ACKED);
-  for (int i = 1; i < MAX_SENT_ACKS; i++) CHECK(!ackRecv(st, old[i]->ack, clock_ms));
 }
 
 // An expired entry is freed (the next DM, the next ACK heard, or ChatClient::loop's sweep), so nothing matches it
-// later: the time-left window alone would see an entry untouched for 2^32 ms (49.7 days) as live again for a lifetime.
+// later: the time-left window alone would see an entry untouched for 2^32 ms less the longest lifetime (48.7 days) as
+// live again.
 static void testExpiredEntryFreed() {
-  for (int how = 0; how < 3; how++) {
-    resetLog();
-    SentState st = {};
-    Msg* m = keyboardDM(st, 0, 1800000000, "long ago");
-    m->status = ST_FAILED;
-    idle(ACK_LIFETIME_MS);
-    if (how == 0) ackExpire(st, clock_ms);   // the loop's sweep
-    if (how == 1) keyboardDM(st, 1, 1800000700, "another DM")->status = ST_ACKED;
-    if (how == 2) CHECK(!ackRecv(st, 0x12345678, clock_ms));   // another node's ACK heard
-    for (int i = 0; i < MAX_SENT_ACKS; i++) CHECK(st.acks[i].ack != m->ack);
-    idle(0x100000000ull - ACK_LIFETIME_MS / 2);   // millis() is back where m's entry has half its lifetime left
-    CHECK(!ackRecv(st, m->ack, clock_ms) && m->status == ST_FAILED);
-  }
+  for (uint32_t t : PROBE_TIMEOUTS)
+    for (int how = 0; how < 3; how++) {
+      resetLog();
+      timeout_ms = t;
+      uint32_t life = ackLifetime(t);
+      SentState st = {};
+      Msg* m = keyboardDM(st, 0, 1800000000, "long ago");
+      m->status = ST_FAILED;
+      idle(life);
+      if (how == 0) ackExpire(st, clock_ms);   // the loop's sweep
+      if (how == 1) keyboardDM(st, 1, 1800000700, "another DM")->status = ST_ACKED;
+      if (how == 2) CHECK(!ackRecv(st, 0x12345678, clock_ms));   // another node's ACK heard
+      for (int i = 0; i < MAX_SENT_ACKS; i++) CHECK(st.acks[i].ack != m->ack);
+      idle(0x100000000ull - life / 2);   // millis() is back where m's entry has half its lifetime left
+      CHECK(!ackRecv(st, m->ack, clock_ms) && m->status == ST_FAILED);
+    }
 }
 
 // A full table overwrites the entry with the least time left, wherever it is (here not the first one).
@@ -448,6 +473,123 @@ static void testExpiredNotAmbiguous() {
   Msg* f = keyboardDM(st, 1, 1800000070, "same text");
   CHECK(e->ack == f->ack);
   CHECK(ackRecv(st, f->ack, clock_ms) && f->status == ST_ACKED && e->status == ST_SENDING);
+}
+
+// ---- lifetimes that follow the attempt. Timeouts below are MeshCore's (calcFloodTimeoutMillisFor,
+// calcDirectTimeoutMillisFor at the pin) for a 160-character DM, with RadioLib 7.7.1's time on air, a 16-symbol
+// preamble and CR 4/8 unless noted: estimated here from the formulas, not measured.
+
+#define DIRECT_7_HOPS_SF12_MS   1022500    // direct, 7 hops, SF12, 62.5 kHz: over 10 minutes
+#define LONGEST_TIMEOUT_MS      72873584   // direct, 63 hops, SF12, 7 kHz (the engine's extremes): about 20.2 hours
+
+// An entry's lifetime is twice its attempt's own timeout (the wait, then as long again for a late ACK), at least
+// ACK_LIFETIME_MS and at most ACK_LIFETIME_MAX_MS, for any timeout (none wraps).
+static void testLifetimeOfAttempt() {
+  CHECK(ackLifetime(0) == ACK_LIFETIME_MS);
+  CHECK(ackLifetime(FAST_TIMEOUT_MS) == ACK_LIFETIME_MS);
+  CHECK(ackLifetime(224100) == ACK_LIFETIME_MS);   // flood at SF12, 62.5 kHz, CR 4/5: the floor still covers it
+  CHECK(ackLifetime(ACK_LIFETIME_MS / 2) == ACK_LIFETIME_MS);
+  CHECK(ackLifetime(ACK_LIFETIME_MS / 2 + 1) == ACK_LIFETIME_MS + 2);
+  CHECK(ackLifetime(DIRECT_7_HOPS_SF12_MS) == 2 * DIRECT_7_HOPS_SF12_MS);
+  CHECK(ackLifetime(ACK_LIFETIME_MAX_MS / 2 - 1) == ACK_LIFETIME_MAX_MS - 2);
+  CHECK(ackLifetime(ACK_LIFETIME_MAX_MS / 2) == ACK_LIFETIME_MAX_MS);
+  CHECK(ackLifetime(LONGEST_TIMEOUT_MS) == ACK_LIFETIME_MAX_MS);
+  CHECK(ackLifetime(0x80000000u) == ACK_LIFETIME_MAX_MS);   // twice it is 2^32: 0 in 32 bits
+  CHECK(ackLifetime(0xFFFFFFFFu) == ACK_LIFETIME_MAX_MS);
+  uint32_t prev = 0;
+  for (uint64_t t = 0; t <= 0xFFFFFFFFull; t += 0xFFFF) {
+    uint32_t life = ackLifetime((uint32_t)t);
+    CHECK(life >= ACK_LIFETIME_MS && life <= ACK_LIFETIME_MAX_MS && life >= prev);
+    CHECK(life >= t || life == ACK_LIFETIME_MAX_MS);   // never shorter than the wait, unless at the bound
+    prev = life;
+  }
+  // the bound: longer than any attempt the engine can make waits, and far below 2^31 ms (the window's limit)
+  CHECK(ACK_LIFETIME_MAX_MS > LONGEST_TIMEOUT_MS && ACK_LIFETIME_MAX_MS <= 0x80000000u / 16);
+}
+
+// An attempt that waits longer than ACK_LIFETIME_MS keeps its entry while it waits and as long again: its ACK still
+// marks the DM once the floor has passed (with one fixed lifetime the ACK was dropped while the DM still waited for
+// it, and a delivered DM was retried and could end [x]).
+static void testSlowAttemptKeepsItsAck() {
+  resetLog();
+  SentState st = {};
+  timeout_ms = DIRECT_7_HOPS_SF12_MS;
+  Msg* m = keyboardDM(st, 0, 1800000000, "far away");
+  Msg* n = keyboardDM(st, 1, 1800000001, "far away too");
+  Msg* o = keyboardDM(st, 2, 1800000002, "and too late");
+  idle(ACK_LIFETIME_MS);   // past the floor: the attempt is still waiting
+  CHECK(ackRecv(st, m->ack, clock_ms) && m->status == ST_ACKED);
+  idle(2 * DIRECT_7_HOPS_SF12_MS - ACK_LIFETIME_MS - 1);
+  CHECK(ackRecv(st, n->ack, clock_ms) && n->status == ST_ACKED);   // late, but in time
+  idle(1);
+  CHECK(!ackRecv(st, o->ack, clock_ms) && o->status == ST_SENDING);
+  CHECK(liveEntries(st) == 0);
+}
+
+// No entry is kept longer than ACK_LIFETIME_MAX_MS, whatever its attempt's timeout (one that twice would wrap
+// included).
+static void testLifetimeAtTheBound() {
+  const uint32_t timeouts[] = { ACK_LIFETIME_MAX_MS / 2, LONGEST_TIMEOUT_MS, ACK_LIFETIME_MAX_MS, 0x80000000u,
+                                0xFFFFFFFFu };
+  for (uint32_t t : timeouts) {
+    resetLog();
+    SentState st = {};
+    timeout_ms = t;
+    Msg* m = keyboardDM(st, 0, 1800000000, "longest");
+    Msg* n = keyboardDM(st, 1, 1800000001, "longest too");
+    idle(ACK_LIFETIME_MAX_MS - 1);
+    CHECK(ackRecv(st, m->ack, clock_ms) && m->status == ST_ACKED);
+    idle(1);
+    CHECK(!ackRecv(st, n->ack, clock_ms) && n->status == ST_SENDING);
+    CHECK(liveEntries(st) == 0);
+  }
+}
+
+// The same ACK expected again (attempt 4 repeats attempt 0's) is kept for the longer of the two: a short attempt
+// doesn't cut a long one's wait, and a long one extends a short one's.
+static void testRenewalKeepsTheLongerWait() {
+  for (int long_first = 0; long_first < 2; long_first++) {
+    resetLog();
+    SentState st = {};
+    timeout_ms = long_first ? DIRECT_7_HOPS_SF12_MS : FAST_TIMEOUT_MS;
+    Msg* m = keyboardDM(st, 0, 1800000000, "renewed");
+    uint32_t a0 = m->ack;
+    timeout_ms = FAST_TIMEOUT_MS;
+    for (int a = 1; a < 4; a++) retry(st, m);
+    idle(60000);
+    timeout_ms = long_first ? FAST_TIMEOUT_MS : DIRECT_7_HOPS_SF12_MS;
+    retry(st, m);   // attempt 4: attempt 0's ACK again
+    CHECK(m->ack == a0);
+    // until the long attempt's lifetime is over: attempt 0's (made 60 s earlier) or attempt 4's
+    idle(2 * DIRECT_7_HOPS_SF12_MS - (long_first ? 60000 : 0) - 1);
+    CHECK(liveEntries(st) == 1);   // attempts 1-3 have expired
+    clock_ms++;
+    CHECK(liveEntries(st) == 0);
+    clock_ms--;
+    CHECK(ackRecv(st, a0, clock_ms) && m->status == ST_ACKED);
+  }
+}
+
+// A full table overwrites the entry with the least time left, which with lifetimes of their own need not be the
+// oldest: an attempt that waits long keeps its entry over newer ones nearer their end.
+static void testFullTableLeastTimeLeft() {
+  resetLog();
+  SentState st = {};
+  timeout_ms = DIRECT_7_HOPS_SF12_MS;
+  Msg* slow = keyboardDM(st, 0, 1800000000, "slow");
+  timeout_ms = FAST_TIMEOUT_MS;
+  Msg* m[MAX_SENT_ACKS - 1];
+  for (int i = 0; i < MAX_SENT_ACKS - 1; i++) {
+    idle(1000);
+    char t[16];
+    snprintf(t, sizeof(t), "msg %d", i);
+    m[i] = keyboardDM(st, 1, 1800000010 + i, t);
+  }
+  Msg* x = keyboardDM(st, 2, 1800000100, "one more");   // full: m[0]'s has the least time left, not slow's
+  CHECK(ackRecv(st, slow->ack, clock_ms) && slow->status == ST_ACKED);
+  CHECK(!ackRecv(st, m[0]->ack, clock_ms) && m[0]->status == ST_SENDING);
+  for (int i = 1; i < MAX_SENT_ACKS - 1; i++) CHECK(ackRecv(st, m[i]->ack, clock_ms));
+  CHECK(ackRecv(st, x->ack, clock_ms));
 }
 
 static void testEvictedRecord() {
@@ -681,6 +823,7 @@ public:
   int ntx = 0;
   bool replies = true;   // false: reads a command and writes nothing (to test a command left without a reply)
   uint32_t rtc = 1800000000;
+  uint32_t est_timeout = FAST_TIMEOUT_MS;   // what sendMessage estimates for each DM attempt (RESP_CODE_SENT 6-9)
 
   // MyMesh::checkSerialInterface
   void loop() {
@@ -736,8 +879,7 @@ public:
         out_frame[0] = 6;
         out_frame[1] = 1;   // flood
         memcpy(&out_frame[2], &ack, 4);
-        uint32_t timeout = 12000;
-        memcpy(&out_frame[6], &timeout, 4);
+        memcpy(&out_frame[6], &est_timeout, 4);
         serial->writeFrame(out_frame, 10);
       } else {
         writeErr(to < 0 ? 2 : 1);
@@ -1346,6 +1488,29 @@ static void testAppAckExpires() {
   delete w;
 }
 
+// An app DM's entry follows the engine's own timeout for its attempt, which the engine's reply carries
+// (RESP_CODE_SENT bytes 6-9), as a typed DM's does.
+static void testAppDmLifetime() {
+  World* w = new World();
+  w->engine.est_timeout = DIRECT_7_HOPS_SF12_MS;
+  w->dm(APP_TXT_PLAIN, 0, 1800000000, 0, "app, far away");
+  uint32_t in_time = w->lastAck();
+  w->dm(APP_TXT_PLAIN, 0, 1800000001, 1, "app, too late");
+  uint32_t late = w->lastAck();
+  idle(ACK_LIFETIME_MS);   // past the floor: the app still waits
+  CHECK(ackRecv(w->st, in_time, clock_ms) && msgs[0].status == ST_ACKED);
+  idle(2 * DIRECT_7_HOPS_SF12_MS - ACK_LIFETIME_MS);
+  CHECK(!ackRecv(w->st, late, clock_ms) && msgs[1].status == ST_SENT);
+  delete w;
+  // the timeout as the tap reads it, little-endian
+  AppCmd c = {};
+  AppSend s;
+  const uint8_t cmd[14] = { APP_CMD_SEND_DM, APP_TXT_PLAIN, 0, 1, 2, 3, 4, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 'x' };
+  const uint8_t reply[APP_SENT_LEN] = { APP_RESP_SENT, 0, 1, 2, 3, 4, 0x78, 0x56, 0x34, 0x12 };
+  appCommand(c, cmd, sizeof(cmd));
+  CHECK(appReply(c, reply, sizeof(reply), s) && s.timeout == 0x12345678u);
+}
+
 static void testAppEvicted() {
   World* w = new World();
   w->dm(APP_TXT_PLAIN, 0, 1800000000, 0, "old one");
@@ -1566,6 +1731,11 @@ int main() {
   testExpiredEntryFreed();
   testFullTableOverwritesOldestAnywhere();
   testExpiredNotAmbiguous();
+  testLifetimeOfAttempt();
+  testSlowAttemptKeepsItsAck();
+  testLifetimeAtTheBound();
+  testRenewalKeepsTheLongerWait();
+  testFullTableLeastTimeLeft();
   testEvictedRecord();
   testEchoes();
   testEchoSameMessage();
@@ -1586,6 +1756,7 @@ int main() {
   testKeyboardAndAppSameSecond();
   testAppAckTableFull();
   testAppAckExpires();
+  testAppDmLifetime();
   testAppEvicted();
   testPrefixTwins();
   testAppEchoes();
