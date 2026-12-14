@@ -28,7 +28,7 @@ struct SentAck {
 enum { ECHO_OFF, ECHO_WAIT_TX, ECHO_COUNT };
 
 struct SentState {
-  SentAck acks[MAX_SENT_ACKS];   // free (ack 0) and expired entries are taken first, else the oldest
+  SentAck acks[MAX_SENT_ACKS];   // a free one (ack 0; expired ones are freed) is taken first, else the oldest
   // our latest channel message, to count repeaters re-sending it (like the apps' "heard N repeats"): its packet hash
   // is taken when it is transmitted (echoTx), then received packets with that hash are its repeats
   uint8_t  echo;          // ECHO_*
@@ -42,6 +42,7 @@ uint32_t msgTextHash(const Msg& m);
 Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash);   // newest outgoing record, or NULL
 void expectAck(SentState& st, const Msg& m, uint32_t ms);   // a DM attempt went out at ms: m.ack is the ACK it expects
 bool ackRecv(SentState& st, uint32_t ack, uint32_t ms);     // true = one we expected: its message is ACKed (if logged)
+void ackExpire(SentState& st, uint32_t ms);   // frees expired entries (ChatClient::loop, every pass)
 void echoArm(SentState& st, const Msg* m);       // a channel message was just queued to send (NULL: one not logged)
 void echoTx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]);   // a channel packet of ours was transmitted
 void echoRx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]);   // a channel packet was received

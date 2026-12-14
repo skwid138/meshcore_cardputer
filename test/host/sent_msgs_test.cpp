@@ -76,11 +76,15 @@ static void channelConv(uint8_t conv[], int c) {   // convOfChannel: CONV_CHANNE
 
 // ---- messages typed here (ChatClient's own sends)
 
-static int liveEntries(const SentState& st) {   // entries an ACK can still match
+static int liveEntries(const SentState& st) {   // entries an ACK can still match: production's expiry, on a copy
+  SentState c = st;
+  ackExpire(c, clock_ms);
   int n = 0;
-  for (int i = 0; i < MAX_SENT_ACKS; i++) n += st.acks[i].ack != 0 && (int32_t)(clock_ms - st.acks[i].expires) < 0;
+  for (int i = 0; i < MAX_SENT_ACKS; i++) n += c.acks[i].ack != 0;
   return n;
 }
+
+static void idle(uint64_t ms) { clock_ms = (uint32_t)(clock_ms + ms); }   // millis() runs on (and wraps)
 
 // ChatClient::sendDM + sendDMAttempt: ST_SENDING until ACKed or given up
 static Msg* keyboardDM(SentState& st, int to, uint32_t ts, const char* text) {
@@ -357,6 +361,93 @@ static void testLifetimeAcrossWrap() {
   CHECK(ackRecv(st, m->ack, clock_ms));
   clock_ms += 1;
   CHECK(!ackRecv(st, n->ack, clock_ms));
+}
+
+// An entry left alone after it expired stays expired, however long the uptime: with a signed comparison it matched
+// again 2^31 ms (24.9 days) after expiry, and a DM given up long before showed [ok].
+static void testExpiredStaysExpired() {
+  resetLog();
+  SentState st = {};
+  Msg* m = keyboardDM(st, 0, 1800000000, "given up");
+  m->status = ST_FAILED;
+  idle(ACK_LIFETIME_MS);
+  CHECK(!ackRecv(st, 0x12345678, clock_ms));   // some other ACK heard: nothing matches
+  idle(0x80000000u);   // 24.9 days later, nothing sent in between
+  CHECK(liveEntries(st) == 0);
+  CHECK(!ackRecv(st, m->ack, clock_ms) && m->status == ST_FAILED);
+}
+
+// The same after a long idle with a full table: the stale entries are free, so two new DMs both keep their entries
+// (with a signed comparison the 15 stale ones looked live and newer, and the second DM overwrote the first's entry).
+static void testLongIdleKeepsNewEntries() {
+  resetLog();
+  SentState st = {};
+  Msg* old[MAX_SENT_ACKS];
+  for (int i = 0; i < MAX_SENT_ACKS; i++) {
+    char t[16];
+    snprintf(t, sizeof(t), "old %d", i);
+    old[i] = keyboardDM(st, 1, 1800000000 + i, t);
+  }
+  CHECK(ackRecv(st, old[0]->ack, clock_ms));   // one delivered: its entry is free
+  idle(0x80000000u + ACK_LIFETIME_MS + 5000);  // the other 15 expired 24.9 days ago
+  Msg* a = keyboardDM(st, 2, 1900000000, "to one contact");
+  idle(2000);
+  Msg* b = keyboardDM(st, 3, 1900000002, "to another");
+  CHECK(ackRecv(st, a->ack, clock_ms) && a->status == ST_ACKED);
+  CHECK(ackRecv(st, b->ack, clock_ms) && b->status == ST_ACKED);
+  for (int i = 1; i < MAX_SENT_ACKS; i++) CHECK(!ackRecv(st, old[i]->ack, clock_ms));
+}
+
+// An expired entry is freed (the next DM, the next ACK heard, or ChatClient::loop's sweep), so nothing matches it
+// later: the time-left window alone would see an entry untouched for 2^32 ms (49.7 days) as live again for a lifetime.
+static void testExpiredEntryFreed() {
+  for (int how = 0; how < 3; how++) {
+    resetLog();
+    SentState st = {};
+    Msg* m = keyboardDM(st, 0, 1800000000, "long ago");
+    m->status = ST_FAILED;
+    idle(ACK_LIFETIME_MS);
+    if (how == 0) ackExpire(st, clock_ms);   // the loop's sweep
+    if (how == 1) keyboardDM(st, 1, 1800000700, "another DM")->status = ST_ACKED;
+    if (how == 2) CHECK(!ackRecv(st, 0x12345678, clock_ms));   // another node's ACK heard
+    for (int i = 0; i < MAX_SENT_ACKS; i++) CHECK(st.acks[i].ack != m->ack);
+    idle(0x100000000ull - ACK_LIFETIME_MS / 2);   // millis() is back where m's entry has half its lifetime left
+    CHECK(!ackRecv(st, m->ack, clock_ms) && m->status == ST_FAILED);
+  }
+}
+
+// A full table overwrites the entry with the least time left, wherever it is (here not the first one).
+static void testFullTableOverwritesOldestAnywhere() {
+  resetLog();
+  SentState st = {};
+  Msg* m[MAX_SENT_ACKS];
+  for (int i = 0; i < MAX_SENT_ACKS; i++) {
+    char t[16];
+    snprintf(t, sizeof(t), "msg %d", i);
+    m[i] = keyboardDM(st, 1, 1800000000 + i, t);
+    idle(1000);
+  }
+  CHECK(ackRecv(st, m[0]->ack, clock_ms));   // the first entry is free
+  Msg* n = keyboardDM(st, 2, 1800000100, "newest");   // takes it
+  idle(1000);
+  Msg* o = keyboardDM(st, 3, 1800000101, "one more");   // full: overwrites m[1]'s, now the oldest
+  CHECK(ackRecv(st, n->ack, clock_ms) && ackRecv(st, o->ack, clock_ms));
+  CHECK(!ackRecv(st, m[1]->ack, clock_ms) && m[1]->status == ST_SENDING);
+  for (int i = 2; i < MAX_SENT_ACKS; i++) CHECK(ackRecv(st, m[i]->ack, clock_ms));
+}
+
+// An expired entry counts for nothing, ambiguity included: a message expecting the ACK value of one that expired is
+// not ambiguous, and that ACK marks it (a copy of the expired one's ACK arriving later than its lifetime is then
+// taken for the new one: the rule for any ACK heard after the lifetime). The two need the same sender timestamp and
+// text more than ACK_LIFETIME_MS apart (an app's timestamp, or our clock stepped back).
+static void testExpiredNotAmbiguous() {
+  resetLog();
+  SentState st = {};
+  Msg* e = keyboardDM(st, 0, 1800000070, "same text");
+  idle(ACK_LIFETIME_MS);
+  Msg* f = keyboardDM(st, 1, 1800000070, "same text");
+  CHECK(e->ack == f->ack);
+  CHECK(ackRecv(st, f->ack, clock_ms) && f->status == ST_ACKED && e->status == ST_SENDING);
 }
 
 static void testEvictedRecord() {
@@ -1470,6 +1561,11 @@ int main() {
   testRepeatedAttemptRenews();
   testExpiredEntriesReusedFirst();
   testLifetimeAcrossWrap();
+  testExpiredStaysExpired();
+  testLongIdleKeepsNewEntries();
+  testExpiredEntryFreed();
+  testFullTableOverwritesOldestAnywhere();
+  testExpiredNotAmbiguous();
   testEvictedRecord();
   testEchoes();
   testEchoSameMessage();

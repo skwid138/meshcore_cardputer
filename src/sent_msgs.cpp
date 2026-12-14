@@ -24,20 +24,37 @@ Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash) {
   return NULL;
 }
 
-// millis() values are compared by their signed difference, so the wrap every 49.7 days doesn't matter.
-static bool live(const SentAck& sa, uint32_t ms) { return sa.ack != 0 && (int32_t)(ms - sa.expires) < 0; }
+// The time an entry has left: up to ACK_LIFETIME_MS (its attempt just went out), 0 once it has expired. It is the
+// unsigned distance from now to its expiry, right across millis()'s wrap; one beyond the lifetime means it expired,
+// however long ago (a signed comparison made an entry live again 2^31 ms after it expired). ms never goes back: every
+// caller passes millis() in the loop task.
+static uint32_t timeLeft(const SentAck& sa, uint32_t ms) {
+  uint32_t left = sa.expires - ms;
+  return sa.ack != 0 && left <= ACK_LIFETIME_MS ? left : 0;
+}
+
+// An expired entry is freed, so nothing matches it later: the window above alone would see an entry left alone for
+// 2^32 ms (49.7 days) as live again for a lifetime. Every use of the table frees them first, and ChatClient::loop
+// calls this on every pass, so an entry never stays that long.
+void ackExpire(SentState& st, uint32_t ms) {
+  for (int a = 0; a < MAX_SENT_ACKS; a++) {
+    if (timeLeft(st.acks[a], ms) == 0) st.acks[a].ack = 0;
+  }
+}
 
 static bool sameMessage(const SentAck& a, const SentAck& b) {
   return a.sender_ts == b.sender_ts && a.text_hash == b.text_hash && memcmp(a.conv, b.conv, CONV_ID_LEN) == 0;
 }
 
 // Attempts 4 and up expect the same ACKs as 0-3 (MeshCore hashes attempt & 3; the app makes up to 8): one entry each,
-// kept for the lifetime from its latest attempt. A new entry takes a free or expired one, else the oldest.
+// kept for the lifetime from its latest attempt. A new entry takes a free one (expired ones are freed first), else
+// the one with the least time left.
 // An ACK doesn't say who sent it, and its value doesn't depend on the recipient: the same text sent to two contacts
 // in the same second expects the same ACK from both. That is seen here, when the second entry is made, and both are
 // marked ambiguous for as long as they are kept, so it still holds once one of them has been overwritten.
 void expectAck(SentState& st, const Msg& m, uint32_t ms) {
   if (m.ack == 0) return;   // 0 marks a free entry
+  ackExpire(st, ms);   // from here, an entry is kept (live) or free
   SentAck e = {};
   e.ack = m.ack;
   e.sender_ts = m.sender_ts;
@@ -47,18 +64,18 @@ void expectAck(SentState& st, const Msg& m, uint32_t ms) {
   int slot = -1;
   for (int a = 0; a < MAX_SENT_ACKS; a++) {
     SentAck& sa = st.acks[a];
-    if (!live(sa, ms)) {
-      if (slot < 0 || live(st.acks[slot], ms)) slot = a;
+    if (sa.ack == 0) {
+      if (slot < 0 || st.acks[slot].ack != 0) slot = a;   // the first free one
     } else if (sa.ack == e.ack && sameMessage(sa, e)) {
       sa.expires = e.expires;   // the same attempt again
       return;
-    } else if (slot < 0 || (live(st.acks[slot], ms) && (int32_t)(sa.expires - st.acks[slot].expires) < 0)) {
+    } else if (slot < 0 || (st.acks[slot].ack != 0 && timeLeft(sa, ms) < timeLeft(st.acks[slot], ms))) {
       slot = a;   // the oldest so far
     }
   }
-  for (int a = 0; a < MAX_SENT_ACKS; a++) {
+  for (int a = 0; a < MAX_SENT_ACKS; a++) {   // kept entries only: an expired one counts for nothing
     SentAck& sa = st.acks[a];
-    if (live(sa, ms) && sa.ack == e.ack) sa.ambiguous = e.ambiguous = true;   // another message (or the one replaced)
+    if (sa.ack == e.ack) sa.ambiguous = e.ambiguous = true;   // another message (or the one replaced)
   }
   st.acks[slot] = e;
 }
@@ -70,10 +87,11 @@ void expectAck(SentState& st, const Msg& m, uint32_t ms) {
 // node's ACK with the value of an entry still kept marks ours too (the protocol can't tell them apart).
 bool ackRecv(SentState& st, uint32_t ack, uint32_t ms) {
   if (ack == 0) return false;   // 0 marks a free entry
+  ackExpire(st, ms);
   int first = -1;
   bool ambiguous = false;
   for (int a = 0; a < MAX_SENT_ACKS; a++) {
-    if (!live(st.acks[a], ms) || st.acks[a].ack != ack) continue;
+    if (st.acks[a].ack != ack) continue;
     if (first < 0) first = a;
     if (st.acks[a].ambiguous) ambiguous = true;
   }

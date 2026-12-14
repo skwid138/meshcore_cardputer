@@ -177,6 +177,7 @@ void ChatClient::logStatus() {
 
 void ChatClient::loop() {
   checkDMRetries();
+  ackExpire(sent, millis());   // so that no expected ACK outlives its lifetime, however long the uptime
   if (!the_mesh.hasPendingWork()) echoIdle(sent);   // nothing left to transmit (or dropped)
   testTick();
   if (air_min_count == 0 || millis() - air_min_at >= 60000) {   // TX airtime once a minute, for the last hour
