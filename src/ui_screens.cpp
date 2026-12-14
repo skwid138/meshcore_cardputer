@@ -1020,11 +1020,15 @@ static void fmtCount(char* dest, uint32_t n) {   // at most 4 chars: 9999, 12k, 
 static void drawRadio() {
   char s[COLS + 1];
   drawStatus("4 RAD");
-  if (!radio_ok) {
+  if (!radio_ok) {   // decided at boot (radio_presence.h); the Cap can't be hot-plugged
+    static const char* const WHY[][3] = {
+      { "No LoRa Cap found.", "Power off and disconnect USB", "before attaching the LoRa Cap." },
+      { "LoRa Cap fault: its RF switch", "(I/O expander) doesn't answer.", "Power off, unplug USB, reseat." },
+      { "LoRa Cap found, but its", "radio didn't start.", "Power off, unplug USB, reseat." } };
+    int w = radio_status.state() == RADIO_NO_CAP ? 0 : radio_status.state() == RADIO_CAP_FAULT ? 1 : 2;
     canvas.setTextColor(C_ALERT);
     canvas.drawString("NO RADIO", 0, BODY_Y + 8, &fonts::Font4);
-    drawRow(3, false, "Check the Cap LoRa-1262", NULL, C_ALERT);
-    drawRow(4, false, "is seated, then reboot.", NULL, C_ALERT);
+    for (int i = 0; i < 3; i++) drawRow(3 + i, false, WHY[w][i], NULL, C_ALERT);
     drawHints("");
     return;
   }

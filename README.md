@@ -51,7 +51,9 @@ and repeaters.
 [Cardputer-Adv](https://docs.m5stack.com/en/core/Cardputer-Adv) +
 [Cap LoRa-1262](https://docs.m5stack.com/en/cap/Cap_LoRa-1262) (868–923 MHz only, so no 433 MHz presets; its GPS
 is used too). Not for the original Cardputer. Attach the antenna before you finish setup; without the Cap the
-device boots but shows `RADIO FAIL: check LoRa Cap`. An SD card (FAT32) is needed only for the wardrive logger.
+device boots with the radio off (`Radio unavailable: no LoRa Cap`, and a cross for the signal bars). The Cap can't be
+hot-plugged: power off and disconnect USB before attaching it. An SD card (FAT32) is needed only for the wardrive
+logger.
 
 ## Install
 

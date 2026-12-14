@@ -285,7 +285,8 @@ void setup() {
   the_mesh.setListener(&client);
 
   uiBegin();
-  Serial.printf("MeshCore Cardputer v%s, boot ok, free heap %u\n", FW_VERSION, ESP.getFreeHeap());
+  Serial.printf("MeshCore Cardputer v%s, boot ok at %u ms, free heap %u\n", FW_VERSION, (unsigned)millis(),
+                ESP.getFreeHeap());
 }
 
 void loop() {
