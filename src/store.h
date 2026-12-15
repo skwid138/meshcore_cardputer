@@ -81,7 +81,7 @@ void msgsChanged();         // schedule a lazy save
 void msgsLoad();
 
 void storeLoop();           // performs lazy saves
-void storeFlush();          // saves anything pending now (before power off)
+void storeFlush();          // saves anything pending now, once (power off); msgsSaveState().unsaved after: it didn't
 // Which files aren't being saved, for the screen: "" or e.g. "msgs+prefs" ("replies": quick replies). Held since the
 // boot (file_swap.h: the flash holds, or may hold, more than was read, and is never written over before a reboot), or
 // the last save failed (the log retries; prefs and replies save again at their next change).

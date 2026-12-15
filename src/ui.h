@@ -61,3 +61,6 @@ void powerOff();                   // main.cpp: deep sleep until G0
 void uiBegin();
 void applyBrightness();
 bool uiLoop();      // true while the display is off
+// main.cpp, first thing in a power off (powerOffScreen; powerOff asks again): stop the logger and save the message
+// log, once. False: changes are still unsaved, and lost when the power goes.
+bool powerOffSave();

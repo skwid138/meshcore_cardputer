@@ -317,6 +317,10 @@ void powerOffScreen(bool empty) {
   M5Cardputer.Display.setTextColor(C_DIM, C_BG);
   M5Cardputer.Display.drawString(empty ? "Charge it, then press G0" : "Press G0 to turn on", 8, 64);
   M5Cardputer.Display.drawString("(or the power switch)", 8, 80);
+  if (!powerOffSave()) {   // never says saved when it wasn't
+    M5Cardputer.Display.setTextColor(C_ALERT, C_BG);
+    M5Cardputer.Display.drawString("Messages not saved", 8, 104);
+  }
   delay(2500);
   powerOff();
 }

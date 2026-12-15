@@ -2,7 +2,8 @@
 //
 // A fake clock and store.cpp's loop: every loop step asks lazyDue() and, when it says so, makes an attempt whose
 // result the test chooses (fault injection). What is on flash is modelled by the time of the last completed save:
-// it holds every change made up to then. A power cut at any moment loses the changes made since.
+// it holds every change made up to then. A power cut at any moment loses the changes made since. storeFlush() (the
+// power off's save) is modelled too: one attempt at once if anything is unsaved.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,15 +37,20 @@ struct Device {
     lazyChanged(s, now);
     if (!pending) { pending = true; oldest_unsaved = now; }
   }
+  void attempt() {   // store.cpp msgsSave()
+    bool ok = result ? result(attempts) : true;
+    if (attempts < 4096) attempt_at[attempts] = now;
+    attempts++;
+    lazyAttempted(s, now, ok);
+    if (ok) pending = false;   // the save wrote the whole log as it is now
+  }
   void loopOnce() {   // store.cpp storeLoop()
-    if (lazyDue(s, now)) {
-      bool ok = result ? result(attempts) : true;
-      if (attempts < 4096) attempt_at[attempts] = now;
-      attempts++;
-      lazyAttempted(s, now, ok);
-      if (ok) pending = false;   // the save wrote the whole log as it is now
-    }
+    if (lazyDue(s, now)) attempt();
     if (pending && now - oldest_unsaved > worst_loss) worst_loss = now - oldest_unsaved;   // a power cut now
+  }
+  bool powerOff() {   // main.cpp powerOffSave(): storeFlush(), then what the screen says (true: nothing is lost)
+    if (s.unsaved) attempt();
+    return !s.unsaved;
   }
   void run(uint32_t ms, uint32_t step = 10) {
     for (uint32_t t = 0; t < ms; t += step) {
@@ -192,6 +198,53 @@ static void testDueAtZero() {
   CHECK(d.attempts == 1 && d.attempt_at[0] == 0 && !d.s.unsaved);
 }
 
+// The power off's save: one attempt at once whenever a change is unsaved (also while a failed one waits for its
+// retry), none otherwise, and it says "saved" only when everything is on flash: never after a failed attempt.
+static void testPowerOffSave() {
+  Device d;   // nothing changed (also: before the boot has loaded the log): no write at all
+  CHECK(d.powerOff() && d.attempts == 0);
+  d.now = 500;
+  d.change();
+  d.run(1000);   // before the quiet time
+  CHECK(d.attempts == 0 && d.powerOff() && d.attempts == 1 && d.attempt_at[0] == 1500 && !d.pending);
+  CHECK(d.powerOff() && d.attempts == 1);   // nothing left: no second write
+
+  Device f;
+  f.result = never;
+  f.change();
+  f.run(LAZY_QUIET_MS);   // failed once, the retry is 30 s away
+  CHECK(f.attempts == 1 && f.s.failing);
+  f.change();
+  CHECK(!f.powerOff() && f.attempts == 2 && f.attempt_at[1] == f.now && f.pending);   // at once; and it says so
+
+  Device g;
+  g.result = failFirst;
+  g.change();
+  g.run(LAZY_QUIET_MS);
+  CHECK(g.attempts == 1 && g.s.unsaved);
+  CHECK(g.powerOff() && g.attempts == 2 && !g.pending);   // the retry, at once, completed
+}
+
+// Seeded streams with chosen results, a power off at a random moment: what it says always matches the flash.
+static bool coin(int attempt) { return (nextRand() >> (attempt % 7)) & 1; }
+static void testPowerOffSaysWhatIsOnFlash() {
+  for (int run = 0; run < 300; run++) {
+    Device d;
+    d.result = coin;
+    d.now = nextRand();
+    int steps = (int)(nextRand() % 200);
+    for (int i = 0; i < steps; i++) {
+      if (nextRand() % 3 == 0) d.change();
+      d.run(nextRand() % 8000, 100);
+    }
+    int before = d.attempts;
+    bool unsaved = d.s.unsaved;
+    bool saved = d.powerOff();
+    CHECK(saved == !d.pending);                           // "saved" only with every change on flash
+    CHECK(d.attempts == before + (unsaved ? 1 : 0));      // one attempt, and only when something was unsaved
+  }
+}
+
 int main() {
   testQuietPeriod();
   testSteadyStream();
@@ -200,6 +253,8 @@ int main() {
   testPersistentFailure();
   testMillisWrap();
   testDueAtZero();
+  testPowerOffSave();
+  testPowerOffSaysWhatIsOnFlash();
   if (failures) {
     printf("  %d check(s) failed\n", failures);
     return 1;
