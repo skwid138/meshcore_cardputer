@@ -242,7 +242,7 @@ bool powerOffSave() {
   wdStop();
   storeFlush();
   off_saved = !msgsSaveState().unsaved;   // only a completed save clears it (lazy_save.h)
-  if (Serial) Serial.println(off_saved ? "power off: msgs on flash" : "power off: msgs NOT saved");
+  if (Serial) Serial.println(off_saved ? "power off: nothing unsaved" : "power off: msgs NOT saved");
   return off_saved;
 }
 
