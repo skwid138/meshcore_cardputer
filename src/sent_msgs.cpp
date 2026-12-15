@@ -66,14 +66,22 @@ static bool sameMessage(const SentAck& a, const SentAck& b) {
   return a.sender_ts == b.sender_ts && a.text_hash == b.text_hash && memcmp(a.conv, b.conv, CONV_ID_LEN) == 0;
 }
 
-// The order in which entries make room: free, heard (remembered only), then still waited for
-static int roomOrder(const SentAck& sa) { return sa.ack == 0 ? 0 : sa.heard ? 1 : 2; }
+// The order in which entries make room (sent_msgs.h): free; one of an ambiguous value another entry also holds (the
+// value stays remembered); heard; still waited for; last, the only entry left of an ambiguous value
+static int roomOrder(const SentState& st, int a) {
+  const SentAck& sa = st.acks[a];
+  if (sa.ack == 0) return 0;
+  if (!sa.ambiguous) return sa.heard ? 2 : 3;
+  for (int b = 0; b < MAX_SENT_ACKS; b++) {
+    if (b != a && st.acks[b].ack == sa.ack) return 1;
+  }
+  return 4;
+}
 
 // Attempts 4 and up expect the same ACKs as 0-3 (MeshCore hashes attempt & 3; the app makes up to 8): one entry each,
 // kept until the latest end of its attempts' lifetimes (a short attempt doesn't cut a long one's wait), and waited for
-// again. A new entry takes a free one (expired ones are freed first), else a heard one, else one still waited for:
-// of those, the one with the least time left, the one nearest its end (with lifetimes of their own not always the
-// oldest).
+// again. A new entry takes a free one (expired ones are freed first), else one by roomOrder: of those, the one with
+// the least time left, the one nearest its end (with lifetimes of their own not always the oldest).
 // An ACK doesn't say who sent it, and its value doesn't depend on the recipient: the same text sent to two contacts
 // in the same second expects the same ACK from both. That is seen here, when the second entry is made, and both are
 // marked ambiguous for as long as they are kept (heard or not), so it still holds once one of them has gone.
@@ -100,7 +108,7 @@ void expectAck(SentState& st, const Msg& m, uint32_t ms, uint32_t timeout) {
     if (slot < 0) {
       slot = a;
     } else {
-      int o = roomOrder(sa), so = roomOrder(st.acks[slot]);
+      int o = roomOrder(st, a), so = roomOrder(st, slot);
       if (o < so || (o == so && timeLeft(sa, ms) < timeLeft(st.acks[slot], ms))) slot = a;   // free ones: the first
     }
   }

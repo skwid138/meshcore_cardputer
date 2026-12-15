@@ -41,10 +41,18 @@
 enum { SENT_TYPED = 1, SENT_APP = 2 };   // kinds of sender of a message of ours (Msg.out OUT_DEVICE, OUT_APP)
 
 // An entry stays for its whole lifetime, also once its ACK has come (heard): its value is remembered, so another
-// message expecting the same value later is ambiguous too, and no copy of the first ACK can mark it. When room is
-// needed a free entry goes first, then a heard one, then one still waited for, each the one with the least time left:
-// as many entries are waited for as when a heard one was freed, and a remembered value is the first thing forgotten
-// (then, as for a copy heard after the lifetime, the copy is taken for the later message).
+// message expecting the same value later is ambiguous too, and no copy of the first ACK can mark it. When the table
+// is full, a new entry takes, of the first kind there is, the one with the least time left:
+// - one whose ambiguous value another entry also holds: nothing is forgotten;
+// - a heard one: its value is forgotten (then, as for a copy heard after the lifetime, a copy of its ACK is taken
+//   for a later message with the same value);
+// - one still waited for: its ACK is then missed (a typed DM is retried, an app DM isn't marked);
+// - last, the only entry left of an ambiguous value. Forgetting it would let a copy of the ambiguous ACK mark a
+//   message expecting the value again (the app's attempt 4, a typed retry, the same text to another contact), and
+//   stop a typed one's retries.
+// So each ambiguous value kept costs one entry for attempts waiting for their ACK, for as long as it is kept (at
+// least ACK_LIFETIME_MS); with every entry such a value, one attempt waits at a time, and a new one makes the oldest
+// value forgotten.
 struct SentAck {
   uint32_t ack, sender_ts, text_hash;
   uint32_t expires;          // millis(): its lifetime after the attempt went out (the latest such, of its attempts)
