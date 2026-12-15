@@ -3,8 +3,8 @@
 // later than LAZY_MAX_MS after the first change not yet saved, so a steady stream of changes (messages, repeats,
 // ACKs less than 5 s apart) can't keep moving the save back. Only a save that completed (the new file written, its
 // size checked and swapped in: file_swap.h) clears the changes; one that fails leaves them unsaved, and the next
-// attempt follows LAZY_RETRY_MS later, however many changes come in between. storeFlush() (power off, reboot) tries
-// at once. No Arduino here, so it is tested on the host (test/host).
+// attempt follows LAZY_RETRY_MS later, however many changes come in between. storeFlush() (power off) tries at
+// once. No Arduino here, so it is tested on the host (test/host).
 
 #include <stdint.h>
 
