@@ -242,7 +242,11 @@ bool powerOffSave() {
   wdStop();
   storeFlush();
   off_saved = !msgsSaveState().unsaved;   // only a completed save clears it (lazy_save.h)
-  if (Serial) Serial.println(off_saved ? "power off: nothing unsaved" : "power off: msgs NOT saved");
+  const char* held = storeNotSaving();     // the settings and quick replies too: their last save failed, or held
+  if (Serial) {
+    Serial.printf("power off: %s%s%s\n", off_saved ? "no unsaved msgs" : "msgs NOT saved",
+                  held[0] ? "; not saving: " : "", held);
+  }
   return off_saved;
 }
 
