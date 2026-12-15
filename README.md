@@ -70,6 +70,12 @@ plugging in USB, release after 2–3 s; after flashing, switch it off and on.
 also keeps the phone pairing. After an update with M5Burner or esptool, pair the phone app again: forget
 `MeshCore-<name>` in the phone's Bluetooth settings, then connect with the PIN from 5 SET.
 
+**Next to other firmware** (e.g. under a launcher), label MeshCore's data partition `meshcore`: a partition with that
+label is always the one it uses. With a single SPIFFS partition (the standard layout) nothing changes. With several and
+none labelled `meshcore`, MeshCore asks you to label one instead of guessing, and changes nothing. A build can set the
+label (`-D DATA_PARTITION='"name"'`) and require it (`-D DATA_PARTITION_STRICT=1`): a strict build never falls back to
+a lone SPIFFS partition with another label, which may belong to another app.
+
 **Your data is never wiped silently.** If the data partition can't be read (another firmware's files, damage, a flash
 error), MeshCore shows what it found and formats only after you press **F** twice, as two separate presses (keys held
 or pressed before the screen appears don't count); any other key powers off and keeps everything. A blank partition (a

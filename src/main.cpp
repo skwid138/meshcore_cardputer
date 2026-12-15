@@ -13,6 +13,7 @@
 #include "wardrive.h"
 #include "data_guard.h"
 #include "identity_fence.h"
+#include "data_partition.h"
 
 // Same objects and setup order as MeshCore's companion_radio main.cpp: the official engine serves the phone app
 // over Bluetooth, and the device UI (ChatClient + ui) is its listener. MeshCore's store reaches the data volume
@@ -249,10 +250,68 @@ void powerOff() {
   deepSleep();
 }
 
-// ---- data partition and identity: never wiped without the owner ----
+// ---- which partition holds the node's data (data_partition.h) ----
 
-// What the label-less SPIFFS.begin() mounts: ESP-IDF takes the first SPIFFS-subtype partition in the table.
+#ifndef DATA_PARTITION
+  #define DATA_PARTITION "meshcore"   // build flag: -D DATA_PARTITION='"name"'
+#endif
+#ifndef DATA_PARTITION_STRICT
+  #define DATA_PARTITION_STRICT 0     // 1: use only the partition labelled DATA_PARTITION, never a lone SPIFFS one
+#endif
+static_assert(sizeof(DATA_PARTITION) <= 17, "partition labels are at most 16 characters");
+#define MAX_DATA_PARTS 32
+
+// The chosen partition. SPIFFS.begin(), the format after a failed mount and SPIFFS.format() (factory reset, also
+// the phone app's) all reach it through its label.
 static const esp_partition_t* data_part;
+
+static DataChoice findDataPartition() {
+  DataPartition parts[MAX_DATA_PARTS];
+  const esp_partition_t* found[MAX_DATA_PARTS];
+  int n = 0;
+  bool all = true;
+  esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, NULL);
+  for (; it; it = esp_partition_next(it)) {   // table order
+    if (n == MAX_DATA_PARTS) { all = false; break; }
+    found[n] = esp_partition_get(it);
+    parts[n] = { found[n]->label, (uint8_t)found[n]->subtype };
+    n++;
+  }
+  esp_partition_iterator_release(it);
+  if (!all) return { PICK_AMBIGUOUS, -1 };   // can't see the whole table: don't guess
+  DataChoice c = choosePartition(parts, n, DATA_PARTITION, DATA_PARTITION_STRICT);
+  if (c.index < 0) return c;
+  // the lookup esp_spiffs_init() does with a label (first data partition with it, any subtype) must lead back here
+  if (esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, found[c.index]->label) !=
+      found[c.index])
+    return { PICK_AMBIGUOUS, -1 };
+  data_part = found[c.index];
+  return c;
+}
+
+static void dataPartitionStop(PickResult why) {   // nothing was mounted or changed
+  switch (why) {
+    case PICK_MISSING:
+      uiStorageAlert("No data partition", "The partition table has no", "SPIFFS data partition.",
+                     "Nothing was changed.", false);
+      break;
+    case PICK_AMBIGUOUS:
+      uiStorageAlert("Which data partition?", "None is clearly MeshCore's.", "Label MeshCore's",
+                     "\"" DATA_PARTITION "\". Nothing changed.", false);
+      break;
+    case PICK_NAMED_MISSING:
+      uiStorageAlert("No \"" DATA_PARTITION "\" partition", "This build uses only the data",
+                     "partition with that label.", "Nothing was changed.", false);
+      break;
+    default:   // PICK_NAMED_NOT_SPIFFS, PICK_NAMED_TWICE
+      uiStorageAlert("Bad \"" DATA_PARTITION "\" partition", "It must exist once, with", "subtype spiffs.",
+                     "Nothing was changed.", false);
+      break;
+  }
+  powerOff();
+}
+
+// ---- data partition and identity: never wiped without the owner ----
 
 static bool readData(uint32_t offset, uint8_t* dest, size_t len) {
   return esp_partition_read(data_part, offset, dest, len) == ESP_OK;
@@ -266,10 +325,10 @@ static const char* probeText(DataProbe p) {
   }
 }
 
-// The data partition didn't mount. Format it at once only if it is verifiably empty (first boot); otherwise only
-// if the owner agrees. Declining keeps every byte and powers off. True once mounted.
+// The chosen data partition didn't mount. Format it at once only if it is verifiably empty (first boot); otherwise
+// only if the owner agrees. Declining keeps every byte and powers off. True once mounted. The probe reads data_part
+// itself and the format reaches it by its label, which findDataPartition() checked leads back to it.
 static bool recoverData() {
-  data_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
   bool found = data_part != NULL;
   if (!found) {
     uiStorageAlert("No data partition", "The partition table has no", "SPIFFS data partition.",
@@ -282,7 +341,7 @@ static bool recoverData() {
                                "creates a NEW identity.", true);
   if (!shouldFormat(found, probe, agreed)) return false;
   uiSplash(true);
-  return SPIFFS.begin(true);   // formats the data partition
+  return SPIFFS.begin(true, "/spiffs", 10, data_part->label);   // formats the data partition (the chosen one only)
 }
 
 // Read-only: the volume's file list, then the identity file read the way MeshCore reads it. seen gets its bytes.
@@ -383,13 +442,15 @@ void setup() {
   Serial.begin(115200);
   board.begin();
   // the splash uses the saved colour scheme; only a format (~22 s) shows one before prefs exist
-  bool fs_ok = SPIFFS.begin(false);
+  DataChoice data = findDataPartition();
+  bool fs_ok = data.index >= 0 && SPIFFS.begin(false, "/spiffs", 10, data_part->label);
   uint8_t id_seen[IDENTITY_FILE_SIZE] = {};   // the identity as read before MeshCore loads it
   IdentityStep id_step = ID_CREATE;
   if (fs_ok) id_step = identityGuard(id_seen);   // before prefsLoad(): it may finish an interrupted save
   if (fs_ok) prefsLoad();
   themeApply();
   uiSplash(false);
+  if (data.index < 0) dataPartitionStop(data.result);
   if (!fs_ok) {
     if (!recoverData()) powerOff();   // data kept untouched
     id_step = identityGuard(id_seen);
@@ -403,7 +464,7 @@ void setup() {
   gpsApply();
   int mv = board.getBattMilliVolts();   // turned on with an empty battery (under 2.5 V = no battery reading)
   if (mv > 2500 && mv < BATT_EMPTY_MV + 50) powerOffScreen(true);
-  data_volume.attach(NULL);   // the label-less mount above: the first SPIFFS partition
+  data_volume.attach(data_part->label);   // the chosen partition, mounted above by its label
   data_volume.identityWritable(identityWritable(id_step));
   store.begin();
   the_mesh.begin();
