@@ -13,15 +13,27 @@ uint32_t msgTextHash(const Msg& m) {
   return h;
 }
 
-static bool isSent(const Msg& m, const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash) {
-  return m.out && m.sender_ts == sender_ts && memcmp(m.conv, conv, CONV_ID_LEN) == 0 && msgTextHash(m) == text_hash;
+// Who sent a record of ours (SENT_*); 0 for a received one, and for one whose direction is unknown
+static uint8_t sentKind(const Msg& m) {
+  return m.out == OUT_DEVICE ? SENT_TYPED : m.out == OUT_APP ? SENT_APP : 0;
+}
+
+// A record of the message (whoever sent it)
+static bool isMessage(const Msg& m, const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash) {
+  return m.sender_ts == sender_ts && memcmp(m.conv, conv, CONV_ID_LEN) == 0 && msgTextHash(m) == text_hash;
+}
+
+// The newest record of the message sent by one of kinds
+static Msg* newestSent(uint8_t kinds, const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash) {
+  for (int i = msgCount() - 1; i >= 0; i--) {
+    Msg* m = msgAt(i);
+    if ((sentKind(*m) & kinds) && isMessage(*m, conv, sender_ts, text_hash)) return m;
+  }
+  return NULL;
 }
 
 Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash) {
-  for (int i = msgCount() - 1; i >= 0; i--) {
-    if (isSent(*msgAt(i), conv, sender_ts, text_hash)) return msgAt(i);
-  }
-  return NULL;
+  return newestSent(SENT_TYPED | SENT_APP, conv, sender_ts, text_hash);
 }
 
 // Twice the attempt's wait, within [ACK_LIFETIME_MS, ACK_LIFETIME_MAX_MS] (sent_msgs.h). Any timeout: one whose double
@@ -71,6 +83,7 @@ void expectAck(SentState& st, const Msg& m, uint32_t ms, uint32_t timeout) {
   e.text_hash = msgTextHash(m);
   e.expires = ms + life;
   memcpy(e.conv, m.conv, CONV_ID_LEN);
+  e.kinds = sentKind(m);
   int slot = -1;
   for (int a = 0; a < MAX_SENT_ACKS; a++) {
     SentAck& sa = st.acks[a];
@@ -78,6 +91,7 @@ void expectAck(SentState& st, const Msg& m, uint32_t ms, uint32_t timeout) {
       if (slot < 0 || st.acks[slot].ack != 0) slot = a;   // the first free one
     } else if (sa.ack == e.ack && sameMessage(sa, e)) {
       if (timeLeft(sa, ms) < life) sa.expires = e.expires;   // the same attempt again: kept for the longer wait
+      sa.kinds |= e.kinds;
       return;
     } else if (slot < 0 || (st.acks[slot].ack != 0 && timeLeft(sa, ms) < timeLeft(st.acks[slot], ms))) {
       slot = a;   // the least time left so far
@@ -90,11 +104,18 @@ void expectAck(SentState& st, const Msg& m, uint32_t ms, uint32_t timeout) {
   st.acks[slot] = e;
 }
 
+static bool markAcked(Msg* m) {
+  if (!m || m->status == ST_ACKED) return false;
+  m->status = ST_ACKED;
+  return true;
+}
+
 // An ACK may belong to any attempt, and over many flood hops it can arrive after a retry or after giving up (within
-// the lifetime). It marks every record of its message: the same message logged twice (typed here and sent by the app
-// in the same second) went on air as the same packet, so the ACK is for both. An ambiguous ACK marks nothing, and its
-// entries are dropped, so no later copy of it can mark the wrong one. An ACK is a 32-bit value heard on air: another
-// node's ACK with the value of an entry still kept marks ours too (the protocol can't tell them apart).
+// the lifetime). It marks this session's records of its message (sent_msgs.h): the same message logged twice (typed
+// here and sent by the app in the same second, or typed twice) went on air as the same packet, so the ACK is for
+// both. An ambiguous ACK marks nothing, and its entries are dropped, so no later copy of it can mark the wrong one.
+// An ACK is a 32-bit value heard on air: another node's ACK with the value of an entry still kept marks ours too (the
+// protocol can't tell them apart).
 bool ackRecv(SentState& st, uint32_t ack, uint32_t ms) {
   if (ack == 0) return false;   // 0 marks a free entry
   ackExpire(st, ms);
@@ -112,13 +133,15 @@ bool ackRecv(SentState& st, uint32_t ack, uint32_t ms) {
   }
   SentAck& sa = st.acks[first];
   bool changed = false;
-  for (int i = 0; i < msgCount(); i++) {
-    Msg* m = msgAt(i);
-    if (m->status != ST_ACKED && isSent(*m, sa.conv, sa.sender_ts, sa.text_hash)) {
-      m->status = ST_ACKED;
-      changed = true;
+  if (sa.kinds & SENT_TYPED) {
+    changed |= markAcked(newestSent(SENT_TYPED, sa.conv, sa.sender_ts, sa.text_hash));
+    for (int i = 0; i < msgCount(); i++) {   // and one typed twice in the second, both still being retried
+      Msg* m = msgAt(i);
+      if (m->status == ST_SENDING && sentKind(*m) == SENT_TYPED && isMessage(*m, sa.conv, sa.sender_ts, sa.text_hash))
+        changed |= markAcked(m);
     }
   }
+  if (sa.kinds & SENT_APP) changed |= markAcked(newestSent(SENT_APP, sa.conv, sa.sender_ts, sa.text_hash));
   if (changed) {
     msgsChanged();
     msg_seq++;   // redraw
@@ -142,14 +165,16 @@ void echoArm(SentState& st, const Msg* m) {
     return;
   }
   uint32_t h = msgTextHash(*m);
-  if (!echoIs(st, *m, h)) {
+  bool same = echoIs(st, *m, h);
+  if (!same) {
     if (st.echo_queued > 1) st.echo_mixed = true;
     st.echo_ts = m->sender_ts;
     st.echo_text_hash = h;
     memcpy(st.echo_conv, m->conv, CONV_ID_LEN);
-  } else if (st.echo == ECHO_COUNT) {
-    return;   // its hash is known already
+    st.echo_kinds = 0;
   }
+  st.echo_kinds |= sentKind(*m);
+  if (same && st.echo == ECHO_COUNT) return;   // its hash is known already
   st.echo = st.echo_mixed ? ECHO_OFF : ECHO_WAIT_TX;
 }
 
@@ -171,7 +196,7 @@ void echoIdle(SentState& st) {
 
 void echoRx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]) {
   if (st.echo != ECHO_COUNT || memcmp(hash, st.echo_hash, ECHO_HASH_LEN) != 0) return;
-  Msg* m = findSent(st.echo_conv, st.echo_ts, st.echo_text_hash);   // one record per repeat: never counted twice
+  Msg* m = newestSent(st.echo_kinds, st.echo_conv, st.echo_ts, st.echo_text_hash);   // one record per repeat
   if (!m) return;
   if (m->attempt < 99) m->attempt++;
   msgsChanged();

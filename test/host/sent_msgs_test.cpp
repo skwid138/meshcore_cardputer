@@ -602,6 +602,66 @@ static void testEvictedRecord() {
   CHECK(msg_count == 1 && msgs[0].status == ST_SENDING);
 }
 
+// ---- records loaded from flash
+
+// A record from an earlier session as msgsLoad() leaves it: never ST_SENDING (store.cpp makes that ST_FAILED). The
+// log is loaded before anything is sent, so it is older than every record of this session (store.cpp appends, and
+// removes a conversation's oldest record first, or the whole conversation).
+static Msg* loaded(int to, uint8_t out, uint8_t status, uint32_t ts, const char* text) {
+  Msg* m = msgAdd();
+  contactConv(m->conv, to);
+  m->ts = m->sender_ts = ts;
+  m->out = out;
+  m->status = status;
+  snprintf(m->text, sizeof(m->text), "%s", text);
+  m->ack = fakeAck(ts, 2, text);   // its last attempt's
+  return m;
+}
+
+static Msg* loadedChan(int chan, uint8_t out, uint8_t status, uint32_t ts, const char* text) {
+  Msg* m = loaded(0, out, status, ts, text);
+  channelConv(m->conv, chan);
+  m->ack = 0;
+  return m;
+}
+
+// The values out takes in a record whose direction is unknown (a damaged record, or another firmware's): the
+// record check keeps them as ours and failed. Never marked or counted later.
+static const uint8_t UNKNOWN_OUT[] = { 3, 0x7F, 0xFF };
+
+// This session's ACKs mark this session's records only. After a power-on reset the clock starts again from the same
+// value until it is set, so a quick reply typed to the same contact at the same uptime second is the same message
+// to the ACK (conversation, sender timestamp, text) as one an earlier session sent and saved: before, the new one's
+// ACK marked both, and the old failed one showed [ok] though it was never delivered.
+static void testLoadedRecordNotAcked() {
+  const uint32_t T = 1772323200u + 40;   // the clock's floor (unset) and 40 s of uptime
+  for (int how = 0; how < 5; how++) {
+    resetLog();
+    SentState st = {};
+    Msg* failed = loaded(0, OUT_DEVICE, ST_FAILED, T, "OK");
+    Msg* app = loaded(0, OUT_APP, ST_SENT, T, "OK");   // the app's, never ACKed either
+    Msg* odd[3];
+    for (int k = 0; k < 3; k++) odd[k] = loaded(0, UNKNOWN_OUT[k], ST_FAILED, T, "OK");
+    Msg* now = keyboardDM(st, 0, T, "OK");
+    uint32_t a0 = now->ack;
+    Msg* twin = NULL;
+    if (how == 1) retry(st, now);                  // the first attempt's ACK after a retry
+    if (how == 2) now->status = ST_FAILED;         // after giving up: a late ACK still marks it
+    if (how == 3) twin = keyboardDM(st, 0, T, "OK");   // typed twice in the second: one packet, both marked
+    uint8_t odd_status = ST_FAILED, app_status = ST_SENT;
+    if (how == 4) {   // only typed records are retried: no load leaves another ST_SENDING (a defence)
+      odd_status = app_status = ST_SENDING;
+      app->status = ST_SENDING;
+      for (int k = 0; k < 3; k++) odd[k]->status = ST_SENDING;
+    }
+    CHECK(ackRecv(st, a0, clock_ms));
+    CHECK(now->status == ST_ACKED && (!twin || twin->status == ST_ACKED));
+    CHECK(failed->status == ST_FAILED && app->status == app_status);
+    for (int k = 0; k < 3; k++) CHECK(odd[k]->status == odd_status);
+    CHECK(findSent(now->conv, T, msgTextHash(*now)) == (twin ? twin : now));
+  }
+}
+
 // Repeats of our latest channel message count once its own transmission has given its hash
 static void testEchoes() {
   resetLog();
@@ -1529,6 +1589,44 @@ static void testAppEvicted() {
   delete w;
 }
 
+// After a reboot the app can send again a message this device logged before it (the same timestamp and text): its
+// record, loaded from flash, is updated and expects the ACK again, so the ACK marks it, and its repeats count on it.
+// No other loaded record is marked or counted: not one typed here of the same message, nor one whose direction is
+// unknown, though newer.
+static void testLoadedAppRecordSentAgain() {
+  const uint32_t T = 1800000500;
+  for (int k = 0; k < 3; k++) {
+    World* w = new World();
+    Msg* app = loaded(0, OUT_APP, ST_SENT, T, "again");
+    app->attempt = 1;
+    Msg* typed = loaded(0, OUT_DEVICE, ST_FAILED, T, "again");
+    Msg* odd = loaded(0, UNKNOWN_OUT[k], ST_FAILED, T, "again");
+    w->dm(APP_TXT_PLAIN, 2, T, 0, "again");   // the app's next attempt, after the reboot
+    CHECK(msg_count == 3 && app->attempt == 2 && app->ack == w->lastAck());
+    CHECK(ackRecv(w->st, w->lastAck(), clock_ms));
+    CHECK(app->status == ST_ACKED && typed->status == ST_FAILED && odd->status == ST_FAILED);
+    delete w;
+
+    w = new World();
+    Msg* chan = loadedChan(0, OUT_APP, ST_SENT, T, "Tester: again");
+    chan->attempt = 3;
+    Msg* chan_typed = loadedChan(0, OUT_DEVICE, ST_SENT, T, "Tester: again");
+    chan_typed->attempt = 7;
+    Msg* chan_odd = loadedChan(0, UNKNOWN_OUT[k], ST_FAILED, T, "Tester: again");
+    chan_odd->attempt = 5;
+    keyboardChan(w->st, 0, T + 9, "something else");   // first a typed one of ours, which went out
+    echoIdle(w->st);
+    w->chan(APP_TXT_PLAIN, 0, T, "again");
+    CHECK(msg_count == 4 && w->st.echo == ECHO_WAIT_TX);
+    uint8_t h[ECHO_HASH_LEN];
+    memset(h, 0x77, sizeof(h));
+    echoTx(w->st, h);
+    echoRx(w->st, h);
+    CHECK(chan->attempt == 4 && chan_typed->attempt == 7 && chan_odd->attempt == 5);
+    delete w;
+  }
+}
+
 static void testPrefixTwins() {
   World* w = new World();
   // two contacts with the same 6-byte key prefix: the engine sends to the first, and the log's conversation is that
@@ -1737,6 +1835,7 @@ int main() {
   testRenewalKeepsTheLongerWait();
   testFullTableLeastTimeLeft();
   testEvictedRecord();
+  testLoadedRecordNotAcked();
   testEchoes();
   testEchoSameMessage();
   testEchoQueued();
@@ -1758,6 +1857,7 @@ int main() {
   testAppAckExpires();
   testAppDmLifetime();
   testAppEvicted();
+  testLoadedAppRecordSentAgain();
   testPrefixTwins();
   testAppEchoes();
   testAppResendQueued();

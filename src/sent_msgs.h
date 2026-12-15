@@ -29,11 +29,23 @@
 // is kept as a 32-bit hash, so two different texts with the same hash, conversation and second can't be told apart:
 // an ACK of either marks both delivered (a typed one is then no longer retried), and repeats of either count on the
 // newer one. Accepted: about 2^-32 per such pair (logAppSend still compares the app's texts in full).
+//
+// Only records of this session are marked or counted. An ACK marks, for each kind of sender that expected it (typed
+// here, the app), the newest record of its message of that kind, and any typed one still being retried; repeats count
+// on the newest record of the latest channel message of a kind that sent it. That is the record that expected it:
+// store.cpp loads the log before anything is sent, appends, and removes a conversation's oldest record first (or the
+// whole conversation), so an older record of the same message (loaded from flash: an earlier session's, with the
+// clock restarted from the same value) never comes first and is gone before it. A loaded record changes only when the
+// app sends that message again (logAppSend updates it), and a record whose direction is unknown (Msg.out other than
+// OUT_DEVICE or OUT_APP: damaged or another firmware's) never.
+enum { SENT_TYPED = 1, SENT_APP = 2 };   // kinds of sender of a message of ours (Msg.out OUT_DEVICE, OUT_APP)
+
 struct SentAck {
   uint32_t ack, sender_ts, text_hash;
   uint32_t expires;          // millis(): its lifetime after the attempt went out (the latest such, of its attempts)
   uint8_t  conv[CONV_ID_LEN];
-  bool     ambiguous;        // another message expected the same ACK value while this one was kept
+  uint8_t  kinds : 2;        // SENT_*: who sent the message expecting it
+  uint8_t  ambiguous : 1;    // another message expected the same ACK value while this one was kept
 };
 enum { ECHO_OFF, ECHO_WAIT_TX, ECHO_COUNT };
 
@@ -44,12 +56,13 @@ struct SentState {
   uint8_t  echo;          // ECHO_*
   uint8_t  echo_queued;   // channel packets of ours queued and not transmitted yet
   bool     echo_mixed;    // ... and not all of them the latest message: a transmission can't be told apart
+  uint8_t  echo_kinds;    // SENT_*: who sent the latest one
   uint8_t  echo_hash[ECHO_HASH_LEN], echo_conv[CONV_ID_LEN];
   uint32_t echo_ts, echo_text_hash;
 };
 
 uint32_t msgTextHash(const Msg& m);
-Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash);   // newest outgoing record, or NULL
+Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash);   // newest record of ours, or NULL
 uint32_t ackLifetime(uint32_t timeout);   // how long an attempt's entry is kept: timeout = its est_timeout (ms)
 // A DM attempt went out at ms: m.ack is the ACK it expects, timeout how long it waits for it (est_timeout)
 void expectAck(SentState& st, const Msg& m, uint32_t ms, uint32_t timeout);
