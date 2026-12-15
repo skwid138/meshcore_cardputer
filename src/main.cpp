@@ -1,6 +1,8 @@
 #include <Arduino.h>
 #include <SPIFFS.h>
 #include <driver/rtc_io.h>
+#include <esp_partition.h>
+#include <dirent.h>
 #include <M5Cardputer.h>
 #include <helpers/ArduinoHelpers.h>
 #include <helpers/MultiSerialInterface.h>
@@ -9,10 +11,14 @@
 #include "chat_client.h"
 #include "ui.h"
 #include "wardrive.h"
+#include "data_guard.h"
+#include "identity_fence.h"
 
 // Same objects and setup order as MeshCore's companion_radio main.cpp: the official engine serves the phone app
-// over Bluetooth, and the device UI (ChatClient + ui) is its listener.
-DataStore store(SPIFFS, rtc_clock);
+// over Bluetooth, and the device UI (ChatClient + ui) is its listener. MeshCore's store reaches the data volume
+// through a fence that keeps it from replacing an identity the boot check found (identity_fence.h).
+static FencedVolume data_volume;
+DataStore store(data_volume, rtc_clock);
 StdRNG fast_rng;
 SimpleMeshTables tables;
 MyMesh the_mesh(radio_driver, fast_rng, rtc_clock, tables, store);
@@ -230,6 +236,9 @@ void powerOff() {
   if (radio_ok) radio.sleep(false);       // cold sleep, TCXO off
   digitalWrite(P_LORA_NSS, HIGH);         // keep the radio deselected while the ESP32 sleeps
   rtc_gpio_hold_en((gpio_num_t)P_LORA_NSS);
+  // a storage alert can stop the boot before gpsBegin(): without its serial port the standby command would go
+  // nowhere and the GPS would keep tracking (~30 mA) until the timer wake
+  if (!Serial1) Serial1.begin(115200, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
   gpsSleepLong();
   M5Cardputer.Speaker.end();
   M5Cardputer.Display.setBrightness(0);
@@ -238,6 +247,127 @@ void powerOff() {
   delay(50);
   if (Serial) { Serial.println("power off"); Serial.flush(); }
   deepSleep();
+}
+
+// ---- data partition and identity: never wiped without the owner ----
+
+// What the label-less SPIFFS.begin() mounts: ESP-IDF takes the first SPIFFS-subtype partition in the table.
+static const esp_partition_t* data_part;
+
+static bool readData(uint32_t offset, uint8_t* dest, size_t len) {
+  return esp_partition_read(data_part, offset, dest, len) == ESP_OK;
+}
+
+static const char* probeText(DataProbe p) {
+  switch (p) {
+    case PROBE_LITTLEFS:   return "Holds another app's LittleFS";
+    case PROBE_READ_ERROR: return "Flash read error";
+    default:               return "Damaged or unknown data";
+  }
+}
+
+// The data partition didn't mount. Format it at once only if it is verifiably empty (first boot); otherwise only
+// if the owner agrees. Declining keeps every byte and powers off. True once mounted.
+static bool recoverData() {
+  data_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
+  bool found = data_part != NULL;
+  if (!found) {
+    uiStorageAlert("No data partition", "The partition table has no", "SPIFFS data partition.",
+                   "Nothing was changed.", false);
+    return false;
+  }
+  DataProbe probe = probeData(readData, data_part->size);
+  bool agreed = formatNeedsOwner(found, probe) &&
+                uiStorageAlert("Data partition unreadable", probeText(probe), "Formatting erases it and",
+                               "creates a NEW identity.", true);
+  if (!shouldFormat(found, probe, agreed)) return false;
+  uiSplash(true);
+  return SPIFFS.begin(true);   // formats the data partition
+}
+
+// Read-only: the volume's file list, then the identity file read the way MeshCore reads it. seen gets its bytes.
+static IdentityStep identityCheck(uint8_t seen[IDENTITY_FILE_SIZE]) {
+  IdentityFacts f = { false, 0, false, false, -1, -1 };
+  DIR* dir = opendir("/spiffs");   // POSIX, not File::openNextFile(): that stops at a file that won't open
+  if (dir) {
+    struct dirent* e;
+    for (errno = 0; (e = readdir(dir)); errno = 0) {   // NULL with errno set = a read error, not the end
+      const char* name = e->d_name[0] == '/' ? e->d_name + 1 : e->d_name;
+      f.files++;
+      if (strcmp(name, IDENTITY_FILE + 1) == 0) f.id_listed = true;
+    }
+    f.listed = errno == 0;
+    closedir(dir);
+  }
+  File file = SPIFFS.open(IDENTITY_FILE, "r");
+  if (file && !file.isDirectory()) {   // on SPIFFS a missing path opens as a directory
+    f.id_opened = true;
+    f.id_size = file.size();
+    f.id_read = file.read(seen, IDENTITY_FILE_SIZE);
+  }
+  file.close();
+  return identityStep(f);
+}
+
+// MeshCore makes and saves a new identity without asking whenever it can't load one. Decide first, from read-only
+// checks, before anything else writes to the volume (prefs recovery, migrations). Powers off, keeping everything,
+// unless it is safe to go on; returns what was found, and seen what was read.
+static IdentityStep identityGuard(uint8_t seen[IDENTITY_FILE_SIZE]) {
+  IdentityStep step = identityCheck(seen);
+  bool go = true;
+  switch (step) {
+    case ID_TRUNCATED:
+      go = uiStorageAlert("Identity file damaged", "It is shorter than a key.", "Going ahead creates a NEW",
+                          "identity for this node.", true);
+      break;
+    case ID_MISSING:
+      go = uiStorageAlert("Identity file missing", "No identity, but node data", "Going ahead creates a NEW",
+                          "identity for this node.", true);
+      break;
+    case ID_UNREADABLE:   // e.g. a flash read error: powering off keeps it, to retry or to back it up and recover
+      go = uiStorageAlert("Identity file unreadable", "Kept as is: power off, then", "retry or back it up. Going",
+                          "ahead creates a NEW one.", true);
+      break;
+    case ID_UNKNOWN:
+      uiStorageAlert("Data volume unreadable", "Its file list can't be read.", "Back it up with a computer.",
+                     "Nothing was changed.", false);
+      go = false;
+      break;
+    default:   // ID_LOAD, ID_CREATE
+      break;
+  }
+  if (!go) powerOff();   // identity file and node data kept untouched
+  return step;
+}
+
+static void wipe(void* p, size_t n) {   // volatile, so the compiler can't drop it as a dead store
+  volatile uint8_t* b = (volatile uint8_t*)p;
+  while (n--) *b++ = 0;
+}
+
+// Right after MyMesh::begin(), before the radio or Bluetooth use the identity: the file must hold exactly the identity
+// MeshCore runs with, and for a loaded one, what the check read. Otherwise MeshCore's own read failed after ours (its
+// save of a new identity was refused, so the file is as it was), or a new identity didn't save: stop. Nothing has
+// been sent by then. Read-only.
+static void identitySettle(IdentityStep step, uint8_t seen[IDENTITY_FILE_SIZE]) {
+  uint8_t now[IDENTITY_FILE_SIZE], prv_pub[IDENTITY_FILE_SIZE], running[IDENTITY_FILE_SIZE];
+  IdentityStep now_step = identityCheck(now);
+  the_mesh.self_id.writeTo(prv_pub, sizeof(prv_pub));   // private key (64), then public key (32)
+  memcpy(running, prv_pub + 64, IDENTITY_PUB_SIZE);     // to file order: public key, then private key
+  memcpy(running + IDENTITY_PUB_SIZE, prv_pub, 64);
+  bool ok = identitySettled(step, seen, now_step, now, running);
+  wipe(now, sizeof(now));   // private keys: no copies left on the stack
+  wipe(prv_pub, sizeof(prv_pub));
+  wipe(running, sizeof(running));
+  wipe(seen, IDENTITY_FILE_SIZE);
+  if (ok) return;
+  if (step == ID_LOAD)
+    uiStorageAlert("Identity read failed", "MeshCore didn't load it.", "It was kept as is and", "nothing was sent.",
+                   false);
+  else
+    uiStorageAlert("Identity not saved", "The new one didn't read", "back. Nothing was sent;", "turn on to retry.",
+                   false);
+  powerOff();
 }
 
 void setup() {
@@ -252,13 +382,17 @@ void setup() {
   rtc_gpio_hold_dis((gpio_num_t)P_LORA_NSS);
   Serial.begin(115200);
   board.begin();
-  // the splash uses the saved colour scheme; only the first boot (formatting, ~22 s) shows it before prefs exist
+  // the splash uses the saved colour scheme; only a format (~22 s) shows one before prefs exist
   bool fs_ok = SPIFFS.begin(false);
+  uint8_t id_seen[IDENTITY_FILE_SIZE] = {};   // the identity as read before MeshCore loads it
+  IdentityStep id_step = ID_CREATE;
+  if (fs_ok) id_step = identityGuard(id_seen);   // before prefsLoad(): it may finish an interrupted save
   if (fs_ok) prefsLoad();
   themeApply();
-  uiSplash();
+  uiSplash(false);
   if (!fs_ok) {
-    SPIFFS.begin(true);   // formats the data partition
+    if (!recoverData()) powerOff();   // data kept untouched
+    id_step = identityGuard(id_seen);
     prefsLoad();
   }
 
@@ -269,8 +403,12 @@ void setup() {
   gpsApply();
   int mv = board.getBattMilliVolts();   // turned on with an empty battery (under 2.5 V = no battery reading)
   if (mv > 2500 && mv < BATT_EMPTY_MV + 50) powerOffScreen(true);
+  data_volume.attach(NULL);   // the label-less mount above: the first SPIFFS partition
+  data_volume.identityWritable(identityWritable(id_step));
   store.begin();
   the_mesh.begin();
+  data_volume.identityWritable(false);   // and from here on, for good
+  identitySettle(id_step, id_seen);
   migrateOldData();
   msgsLoad();
   quickLoad();

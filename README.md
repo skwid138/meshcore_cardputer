@@ -70,6 +70,15 @@ plugging in USB, release after 2–3 s; after flashing, switch it off and on.
 also keeps the phone pairing. After an update with M5Burner or esptool, pair the phone app again: forget
 `MeshCore-<name>` in the phone's Bluetooth settings, then connect with the PIN from 5 SET.
 
+**Your data is never wiped silently.** If the data partition can't be read (another firmware's files, damage, a flash
+error), MeshCore shows what it found and formats only after you press **F** twice, as two separate presses (keys held
+or pressed before the screen appears don't count); any other key powers off and keeps everything. A blank partition (a
+fresh install) is still set up automatically; the start screen mentions formatting only when a format is about to
+happen. The node's identity is read before MeshCore loads it: if it is missing next to other files, cut short or
+unreadable, MeshCore asks the same way before creating a new one, and powering off keeps the old file. Once an identity
+has loaded, MeshCore can't replace it while starting, and if the identity it runs with isn't the one on file, it stops
+before the radio or Bluetooth use it.
+
 ## Using it
 
 | Key | Action |
