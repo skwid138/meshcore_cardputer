@@ -988,6 +988,14 @@ static void testCliRebootAndPowerOffSaveOnce() {
   resetPowerOff();
   cliCommand("shutdown");   // nothing unsaved: no attempt, and it truthfully reports the log on flash
   CHECK(msgsSaveState().attempts == 2 && deep_sleeps == 1 && off_saved && screen_not_saved == 0);
+  // a save that fails: the CLI power off still makes one attempt only (the hook passes "poweroff" on unsaved)
+  resetPowerOff();
+  typedDM(0, 1800009002, "unsaved at cli poweroff");
+  fakefs.write_keep = 10;
+  cliCommand("poweroff");
+  CHECK(msgsSaveState().attempts == 3 && msgsSaveState().failed == 1 && deep_sleeps == 1 && !off_saved);
+  CHECK(screen_not_saved == 1 && strcmp(Serial.last, "power off: msgs NOT saved") == 0);
+  fakefs.clearFaults();
 }
 
 // The power off is truthful: a refused (hold) or failed save shows "Messages not saved" and says NOT saved; one
