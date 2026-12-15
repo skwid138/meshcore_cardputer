@@ -66,3 +66,6 @@ bool uiStorageAlert(const char* title, const char* line1, const char* line2, con
 void uiBegin();
 void applyBrightness();
 bool uiLoop();      // true while the display is off
+// main.cpp, first thing in a power off (powerOffScreen; powerOff asks again): stop the logger and save the message
+// log, once. False: changes are still unsaved, and lost when the power goes.
+bool powerOffSave();

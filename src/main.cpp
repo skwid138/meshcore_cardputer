@@ -223,7 +223,7 @@ static void gpsLoop() {
   }
 }
 
-// ---- power off (G0 held 3 s, or an empty battery) ----
+// ---- power off (G0 held 3 s, an empty battery, or MeshCore's CLI "poweroff" / "shutdown") ----
 // Deep sleep with everything else off; G0 turns it back on (a normal boot; the clock survives). The GPS can't be
 // switched off, only put in standby for up to 6 h, so a timer wakes the ESP32 just after it, sends it back to sleep
 // and goes straight back to deep sleep.
@@ -245,9 +245,34 @@ static void deepSleep() {
   esp_deep_sleep_start();
 }
 
-void powerOff() {
+// MeshCore's CLI (the phone app's command line, a contact allowed remote CLI) powers off through the board. Its
+// ESP32Board::powerOff() went straight to deep sleep: no save, the GPS not put in standby, no G0 wake-up. This is the
+// device's own power off instead, with its screen and the save first. It doesn't return, as the engine expects.
+void CardputerBoard::powerOff() { powerOffScreen(false); }
+
+// First, while the screen says "Powering off": stop the logger and save the message log, once (powerOff() asks again,
+// for the stops at boot that power off without the screen: before the log is loaded nothing is unsaved, so they
+// write nothing). False when changes are still unsaved (the save failed, or was refused because the boot kept the
+// log's file as it found it: store.h msgsFileFlags()); they are lost when the power goes, and the screen says so.
+// The power off goes on: the user asked for it, or the battery is empty, and what makes a save fail here (a full
+// flash, a rename that keeps failing) mostly lasts, so stopping would only put off the same loss.
+static bool off_save_done = false, off_saved = false;
+bool powerOffSave() {
+  if (off_save_done) return off_saved;
+  off_save_done = true;
   wdStop();
   storeFlush();
+  off_saved = !msgsSaveState().unsaved;   // only a completed save clears it (lazy_save.h)
+  const char* held = storeNotSaving();     // the settings and quick replies too: their last save failed, or held
+  if (Serial) {
+    Serial.printf("power off: %s%s%s\n", off_saved ? "no unsaved msgs" : "msgs NOT saved",
+                  held[0] ? "; not saving: " : "", held);
+  }
+  return off_saved;
+}
+
+void powerOff() {
+  powerOffSave();
   if (radio_ok) radio.sleep(false);       // cold sleep, TCXO off
   digitalWrite(P_LORA_NSS, HIGH);         // keep the radio deselected while the ESP32 sleeps
   rtc_gpio_hold_en((gpio_num_t)P_LORA_NSS);
