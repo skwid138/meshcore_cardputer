@@ -10,6 +10,7 @@
 #include "target.h"
 #include "chat_client.h"
 #include "ui.h"
+#include "reboot_save.h"
 #include "wardrive.h"
 #include "data_guard.h"
 #include "identity_fence.h"
@@ -52,6 +53,10 @@ static void migrateOldData() {
   if (!SPIFFS.exists("/contacts3") && contactsLoad(the_mesh)) store.saveContacts(&the_mesh);
   if (!SPIFFS.exists("/channels2") && channelsLoad(the_mesh)) store.saveChannels(&the_mesh);
 }
+
+// The engine's link to the phone app: before a reboot the app asks for, the message log is saved (reboot_save.h).
+// Everything passes through untouched.
+static RebootSaveLink<BaseSerialInterface> app_link(interface_manager, storeFlush);
 
 void bluetoothApply() {   // on only once onboarded (no app-driven TX before a region is chosen) and not turned off
   if (prefs.onboarded && !prefs.ble_off) interface_manager.enableBluetooth();
@@ -141,6 +146,13 @@ bool CardputerSensors::setSettingValue(const char* name, const char* value) {
     gpsApply();
   }
   return true;
+}
+
+// MeshCore's CLI (the phone app's command line, a contact allowed remote CLI) asks the board before its own commands:
+// save the message log before its "reboot" (reboot_save.h). Nothing is handled here.
+bool CardputerBoard::handleCommand(const char* command, uint32_t, char*) {
+  if (rebootCommand(command)) storeFlush();
+  return false;
 }
 
 static void gpsSetPosition(const GpsFix& f) {
