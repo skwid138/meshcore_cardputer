@@ -150,10 +150,10 @@ inline int fakeStat(const char* full, struct stat* st) {
 }
 #define stat(p, s) fakeStat(p, s)
 
-// #9 6755551's spiffsRead() (store.cpp) reads "/spiffs<path>" through the VFS (open/read/close) to see errno: ENOENT for a
+// #9's spiffsRead() (6755551, 651d296) (store.cpp) reads "/spiffs<path>" through the VFS (open/read/close) to see errno: ENOENT for a
 // missing name and for data the file system reports deleted (READ_GONE), EIO for any other failure. Answered from the
 // fake. A read that fails part-way returns -1 and nothing of that call, as store.cpp's comment says of ESP-IDF's SPIFFS
-// (it reads 256 bytes a call, so what came before is kept). Variadic function-like macros map open/read/close to
+// (it reads 251 bytes a call, one page's data, so what came before is kept). Variadic function-like macros map open/read/close to
 // fake* names: SPIFFS.open(...), f.read(...) and f.close() reach the aliases above, open(full, flags), read(fd, ...) and
 // close(fd) the functions here.
 struct FakeFd {
