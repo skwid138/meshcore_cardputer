@@ -169,10 +169,12 @@ void ChatClient::packetOut(const uint8_t* raw, int len) {
 
 void ChatClient::logStatus() {
   if (!Serial) return;
-  Serial.printf("rx %u tx %u rxerr %u | rssi %.0f nf %d | heap %u\n",
+  const LazySave& save = msgsSaveState();   // completed of attempted log saves, and changes not yet on flash
+  Serial.printf("rx %u tx %u rxerr %u | rssi %.0f nf %d | heap %u | msgs saved %u/%u unsaved %d%s\n",
                 (unsigned)radio_driver.getPacketsRecv(), (unsigned)radio_driver.getPacketsSent(),
                 (unsigned)radio_driver.getPacketsRecvErrors(), radio_driver.getCurrentRSSI(),
-                radio_driver.getNoiseFloor(), (unsigned)ESP.getFreeHeap());
+                radio_driver.getNoiseFloor(), (unsigned)ESP.getFreeHeap(), (unsigned)save.completed,
+                (unsigned)save.attempts, save.unsaved ? 1 : 0, msgsFileFlags());
 }
 
 void ChatClient::loop() {

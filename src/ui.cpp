@@ -34,13 +34,20 @@ static uint8_t batt_pct = 0;
 
 // Status bar: title (11 chars) | unread | GPS | signal | battery | clock, with thin dividers between the right-hand
 // groups. x: title 2-89, unread 92-115, GPS 118-124, signal 129-144, battery 151-190, clock 197-236.
+// While something isn't being saved (storeNotSaving: the boot toast says what), the title's last cell is a "!".
 // No charging mark: the charger's status pins aren't wired to the ESP32, and the battery voltage can't tell.
 void drawStatus(const char* title) {
   canvas.fillRect(0, 0, SCR_W, ROW_H, C_FG);
   canvas.setTextColor(C_BG);
+  bool not_saving = storeNotSaving()[0] != 0;
   char t[12];
-  toAscii(t, title, 11);
+  toAscii(t, title, not_saving ? 10 : 11);
   canvas.drawString(t, 2, 0);
+  if (not_saving) {
+    canvas.setTextColor(C_ALERT);
+    canvas.drawString("!", 82, 0);
+    canvas.setTextColor(C_BG);
+  }
 
   int unread = 0;
   for (int i = 0; i < msgCount(); i++) unread += msgAt(i)->unread;
@@ -335,7 +342,10 @@ void uiBegin() {
   batt_pct = board.battPercent();
   seen_added = msg_added;
   go(prefs.onboarded ? S_INBOX : S_REGION);
+  char held[COLS + 1];
+  snprintf(held, sizeof(held), "Not saving: %s", storeNotSaving());
   if (!radio_ok) toast("RADIO FAIL: check LoRa Cap");
+  else if (storeNotSaving()[0]) toast(held);   // the "!" on the status bar stays
   wake();
 }
 
