@@ -51,8 +51,9 @@ enum { SENT_TYPED = 1, SENT_APP = 2 };   // kinds of sender of a message of ours
 //   message expecting the value again (the app's attempt 4, a typed retry, the same text to another contact), and
 //   stop a typed one's retries.
 // So each ambiguous value kept costs one entry for attempts waiting for their ACK, for as long as it is kept (at
-// least ACK_LIFETIME_MS); with every entry such a value, one attempt waits at a time, and a new one makes the oldest
-// value forgotten.
+// least ACK_LIFETIME_MS). With every entry such a value, one attempt waits at a time, and a new one makes the value
+// with the least time left forgotten, unless the new one expects that value itself: it then takes the value's entry
+// and keeps its end, if later.
 struct SentAck {
   uint32_t ack, sender_ts, text_hash;
   uint32_t expires;          // millis(): its lifetime after the attempt went out (the latest such, of its attempts)

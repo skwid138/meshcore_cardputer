@@ -84,7 +84,8 @@ static int roomOrder(const SentState& st, int a) {
 // the least time left, the one nearest its end (with lifetimes of their own not always the oldest).
 // An ACK doesn't say who sent it, and its value doesn't depend on the recipient: the same text sent to two contacts
 // in the same second expects the same ACK from both. That is seen here, when the second entry is made, and both are
-// marked ambiguous for as long as they are kept (heard or not), so it still holds once one of them has gone.
+// marked ambiguous for as long as they are kept (heard or not), so it still holds once one of them has gone. A new
+// entry that takes the entry of its own value (a full table) keeps that entry's end if later, as a repeat does.
 void expectAck(SentState& st, const Msg& m, uint32_t ms, uint32_t timeout) {
   if (m.ack == 0) return;   // 0 marks a free entry
   ackExpire(st, ms);   // from here, an entry is kept or free
@@ -116,6 +117,7 @@ void expectAck(SentState& st, const Msg& m, uint32_t ms, uint32_t timeout) {
     SentAck& sa = st.acks[a];
     if (sa.ack == e.ack) sa.ambiguous = e.ambiguous = true;   // another message (or the one replaced)
   }
+  if (st.acks[slot].ack == e.ack && timeLeft(st.acks[slot], ms) > life) e.expires = st.acks[slot].expires;
   st.acks[slot] = e;
 }
 

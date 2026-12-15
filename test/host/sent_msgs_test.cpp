@@ -806,6 +806,28 @@ static void testRememberedMakeRoomFirst() {
   CHECK(ackRecv(s3, z->ack, clock_ms));
 }
 
+static const SentAck* entryOf(const SentState& st, uint32_t ack) {
+  for (int i = 0; i < MAX_SENT_ACKS; i++) {
+    if (st.acks[i].ack == ack) return &st.acks[i];
+  }
+  return NULL;
+}
+
+// Every entry the only one of a different ambiguous value: two messages with the same text in one second, one kept 24
+// hours, the other's entry ended.
+static void fillLoneAmbiguous(SentState& st) {
+  for (int r = 0; r < MAX_SENT_ACKS; r++) {
+    char t[16];
+    snprintf(t, sizeof(t), "lone %d", r);
+    timeout_ms = FAST_TIMEOUT_MS;
+    keyboardDM(st, 0, 1800000400 + r, t);
+    timeout_ms = ACK_LIFETIME_MAX_MS / 2;   // kept 24 hours
+    keyboardDM(st, 1, 1800000400 + r, t);
+    idle(ACK_LIFETIME_MS);   // the fast one's entry ends
+  }
+  timeout_ms = FAST_TIMEOUT_MS;
+}
+
 // An ambiguous value is the last thing a full table forgets. A new entry takes, of the first kind there is, the one
 // with the least time left: one whose ambiguous value another entry also holds (nothing is forgotten), a heard one,
 // one still waited for, and last the only entry left of an ambiguous value.
@@ -883,20 +905,11 @@ static void testAmbiguousMakeRoomLast() {
   keyboardDM(s3, 3, 1800000200, "needs room");
   Msg* k = keyboardDM(s3, 1, 1800000300, "answered");   // h's text to another contact in that second
   CHECK(ackRecv(s3, k->ack, clock_ms) && k->status == ST_SENDING);
-  // every entry the only one of an ambiguous value: a new attempt still gets an entry (the oldest value's), and the
-  // next one takes it, so one attempt waits at a time; the oldest value is forgotten (the bound)
+  // every entry the only one of an ambiguous value: a new attempt still gets an entry (that of the value with the
+  // least time left), and the next one takes it, so one attempt waits at a time; that value is forgotten (the bound)
   resetLog();
   SentState s4 = {};
-  for (int r = 0; r < MAX_SENT_ACKS; r++) {
-    char t[16];
-    snprintf(t, sizeof(t), "lone %d", r);
-    timeout_ms = FAST_TIMEOUT_MS;
-    keyboardDM(s4, 0, 1800000400 + r, t);
-    timeout_ms = ACK_LIFETIME_MAX_MS / 2;   // kept 24 hours
-    keyboardDM(s4, 1, 1800000400 + r, t);
-    idle(ACK_LIFETIME_MS);   // the fast one's entry ends
-  }
-  timeout_ms = FAST_TIMEOUT_MS;
+  fillLoneAmbiguous(s4);
   Msg* p = keyboardDM(s4, 2, 1800000500, "first new");
   Msg* q = keyboardDM(s4, 2, 1800000501, "second new");
   CHECK(!ackRecv(s4, p->ack, clock_ms) && p->status == ST_SENDING);
@@ -905,6 +918,23 @@ static void testAmbiguousMakeRoomLast() {
   CHECK(ackRecv(s4, g0->ack, clock_ms) && g0->status == ST_ACKED);
   Msg* g1 = keyboardDM(s4, 3, 1800000401, "lone 1");
   CHECK(ackRecv(s4, g1->ack, clock_ms) && g1->status == ST_SENDING);
+  // the same, when the new attempt expects that value itself: it takes the value's own entry and keeps its later end,
+  // so nothing is forgotten (before, the value was kept only to the new attempt's end)
+  resetLog();
+  SentState s6 = {};
+  fillLoneAmbiguous(s6);
+  const SentAck* v0 = entryOf(s6, fakeAck(1800000400, 0, "lone 0"));
+  uint32_t end0 = v0 ? v0->expires : 0;
+  Msg* r0 = keyboardDM(s6, 2, 1800000400, "lone 0");   // value 0 again, to a third contact
+  v0 = entryOf(s6, r0->ack);
+  CHECK(v0 && v0->expires == end0 && end0 != 0);
+  CHECK(ackRecv(s6, r0->ack, clock_ms) && r0->status == ST_SENDING);
+  idle(ACK_LIFETIME_MS);   // r0's own lifetime has ended
+  Msg* t0 = keyboardDM(s6, 3, 1800000400, "lone 0");
+  CHECK(ackRecv(s6, t0->ack, clock_ms) && t0->status == ST_SENDING);
+  Msg* u = keyboardDM(s6, 3, 1800000600, "unrelated");   // takes value 0's entry: keeps its own lifetime
+  idle(ACK_LIFETIME_MS);
+  CHECK(!ackRecv(s6, u->ack, clock_ms) && u->status == ST_SENDING);
 }
 
 // Remembered and ambiguous entries across millis()'s wrap: still ambiguous after it, and gone at the end of their
