@@ -26,9 +26,12 @@ SimpleMeshTables tables;
 MyMesh the_mesh(radio_driver, fast_rng, rtc_clock, tables, store);
 MultiSerialInterface interface_manager;
 SerialBLEInterface bluetooth_interface;
+// The engine's link to the phone app: before a reboot the app asks for, the message log is saved (reboot_save.h).
+// Everything passes through untouched.
+static RebootSaveLink<BaseSerialInterface> reboot_save(interface_manager, storeFlush);
 // The engine talks to the app through this: it passes everything through and logs the app's text sends (sent_msgs.h)
 static void appSent(const AppSend& s) { client.onAppSend(s); }
-static AppSendTap<BaseSerialInterface> app_link(interface_manager, appSent);
+static AppSendTap<BaseSerialInterface> app_link(reboot_save, appSent);
 
 bool radio_ok = false;
 uint32_t loop_max_ms = 0;
@@ -53,10 +56,6 @@ static void migrateOldData() {
   if (!SPIFFS.exists("/contacts3") && contactsLoad(the_mesh)) store.saveContacts(&the_mesh);
   if (!SPIFFS.exists("/channels2") && channelsLoad(the_mesh)) store.saveChannels(&the_mesh);
 }
-
-// The engine's link to the phone app: before a reboot the app asks for, the message log is saved (reboot_save.h).
-// Everything passes through untouched.
-static RebootSaveLink<BaseSerialInterface> app_link(interface_manager, storeFlush);
 
 void bluetoothApply() {   // on only once onboarded (no app-driven TX before a region is chosen) and not turned off
   if (prefs.onboarded && !prefs.ble_off) interface_manager.enableBluetooth();
