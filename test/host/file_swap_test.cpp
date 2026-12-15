@@ -9,8 +9,12 @@
 // two steps, as on SPIFFS (the new name's header, then the old one deleted): a cut or a failure between leaves two
 // names of one file ("twins"), and removing or truncating either deletes the data both name: the other is then listed
 // with its data gone (read: READ_GONE). A remove cut part-way has hidden its name and deleted the data from the end.
-// The boot itself is faulted the same way, and so are sequences of saves and boots of a message log (the log model at
-// the end), exhaustively for two sessions and seeded for longer ones.
+// SPIFFS's garbage collection is modelled where it changes what a read says: a cut while it moved a page of a file
+// (inside a save's write, or another file's) leaves the file reading as missing from that page with its data whole on
+// flash (relocated: READ_GONE, the same as data gone), until a later collection relinks them (heal); and a completed
+// collection splits two names of one file, one of them then reading as missing (split). The boot itself is faulted the
+// same way, and so are sequences of saves and boots of a message log (the log model at the end), exhaustively for two
+// sessions and seeded for longer ones.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,13 +34,21 @@ static int failures = 0;
 // ---- the fake file system: /msgs and /msgs.tmp (or another file and its temp file: base)
 
 #define MAXLEN 64
-struct FakeFile { bool exists; size_t len; char data[MAXLEN]; size_t readable; };   // readable < len: data gone
+struct FakeFile {
+  bool exists;
+  size_t len;
+  char data[MAXLEN];
+  size_t readable;   // readable < len: reads stop there as READ_GONE; the data after it are gone, unless relocated
+  bool relocated;    // ... they are whole on flash (an interrupted page move): a later collection relinks them
+};
 static FakeFile main_file, tmp_file;
 static bool twins = false;          // main_file and tmp_file are two names of one file (a rename cut part-way)
 static bool exposed = false;        // twins' data were deleted by a save that hasn't completed: the log is only in RAM
 static bool atomic_rename = false;  // the earlier probe's model (testThreeSessionSweep)
 static FakeFile* shared = NULL;     // written while it had a twin: still one object with the twin's name, so removing
                                     // that name may delete the new data too (SPIFFS: same object id; pessimistic)
+static int gc_off = -1;             // a CUT on a write of one file hits the collection moving the other's page at this
+                                    // byte: that file is relocated from there (-1: no collection)
 
 static const char* OLD = "the old log, complete";
 static const char* NEW = "the new log, longer than the old one";
@@ -77,8 +89,8 @@ static bool prefixOf(const FakeFile& f, const char* text) {
   return f.exists && f.readable == f.len && f.len <= strlen(text) && memcmp(f.data, text, f.len) == 0;
 }
 static bool same(const FakeFile& a, const FakeFile& b) {
-  return a.exists == b.exists &&
-         (!a.exists || (a.len == b.len && a.readable == b.readable && memcmp(a.data, b.data, a.len) == 0));
+  return a.exists == b.exists && (!a.exists || (a.len == b.len && a.readable == b.readable &&
+                                                a.relocated == b.relocated && memcmp(a.data, b.data, a.len) == 0));
 }
 static FakeFile& otherOf(const FakeFile* f) { return f == &main_file ? tmp_file : main_file; }
 static void loseTwin(const FakeFile* f, size_t keep) {   // f's twin loses its data (from the end, keep bytes left)
@@ -95,6 +107,28 @@ static void loseTwin(const FakeFile* f, size_t keep) {   // f's twin loses its d
 static void writeOverTwin(FakeFile* f) {   // opened with truncation: the data its twin names are deleted
   if (twins) shared = f;
   loseTwin(f, 0);
+}
+// The collection moved f's page at byte off and was cut before it rewrote f's index: f reads as missing from there,
+// its data whole on flash. Two names of one file: see split().
+static void relocate(FakeFile& f, size_t off) {
+  if (!f.exists || twins || f.relocated || f.readable < f.len || off >= f.len) return;
+  f.readable = off;
+  f.relocated = true;
+}
+static void heal() {   // a later collection relinked them
+  FakeFile* both[] = { &main_file, &tmp_file };
+  for (FakeFile* f : both) {
+    if (!f->relocated) continue;
+    f->readable = f->len;
+    f->relocated = false;
+  }
+}
+// Two names of one file, and a completed collection moved the page at byte off and rewrote the other name's index:
+// stale reads as missing from there, the other name whole; still one file's names (removing either deletes the data
+// both name).
+static void split(FakeFile& stale, size_t off) {
+  if (!twins || off >= stale.len || stale.readable < stale.len) return;
+  stale.readable = off;
 }
 
 // Whether the fault hits operation number op (call once per operation).
@@ -118,12 +152,14 @@ static bool fakeWrite(const char* path, const void* src, size_t len) {
   if (fault_path && strcmp(path, fault_path) == 0) wrote_fault_path = true;
   if (write_fails_untouched) return false;
   if (h && fault == CUT) {
+    if (op == cut_at && gc_off >= 0) relocate(otherOf(f), (size_t)gc_off);   // the collection ran in this write
     if (op == cut_at && torn >= 0) {
       if (only_copy) only_copy_overwritten = true;
       writeOverTwin(f);
       f->exists = true;
       f->len = (size_t)torn < len ? (size_t)torn : len;
       f->readable = f->len;
+      f->relocated = false;
       memcpy(f->data, src, f->len);
     }
     return false;
@@ -137,6 +173,7 @@ static bool fakeWrite(const char* path, const void* src, size_t len) {
   memcpy(f->data, src, f->len < len ? f->len : len);
   if (h && fault == LONG_WRITE) f->len = len + 3;   // not truncated: stale bytes after the new ones
   f->readable = f->len;
+  f->relocated = false;
   return !(h && fault == FAIL);
 }
 static long fakeSize(const char* path) {
@@ -209,7 +246,7 @@ static const FileOps FS = { fakeWrite, fakeSize, fakeRemove, fakeRename, fakeRea
 static void clearFaults() {
   fault = NONE;
   fault_on = AT_INDEX;
-  fault_op = cut_at = torn = -1;
+  fault_op = cut_at = torn = gc_off = -1;
   fault_path = NULL;
   fault_after_write = fault_used = wrote_fault_path = false;
   tmp_remove_fails = write_fails_untouched = renames_fail = read_fails_open = read_short_ok = false;
@@ -239,6 +276,7 @@ static void setFile(FakeFile& f, const char* text) {
   f.exists = text != NULL;
   f.len = text ? strlen(text) : 0;
   f.readable = f.len;
+  f.relocated = false;
   if (text) memcpy(f.data, text, f.len);
   twins = false;
   shared = NULL;
@@ -250,7 +288,7 @@ static void setTwins(const char* text) {   // a rename cut between its two steps
 }
 
 static SwapFile fileOf(const char* path, size_t rec, uint16_t min, uint16_t max) {
-  SwapFile f = { path, rec, min, max, false, false, HOLD_NONE, FILE_ABSENT, GONE_NONE, false };
+  SwapFile f = { path, rec, min, max, false, false, HOLD_NONE, FILE_ABSENT, GONE_NONE, false, false };
   return f;
 }
 
@@ -520,6 +558,7 @@ static void putTorn(int len) {   // the first save, cut while it wrote its temp 
   setFile(tmp_file, NULL);
   tmp_file.exists = true;
   tmp_file.len = tmp_file.readable = (size_t)len;
+  tmp_file.relocated = false;
   memcpy(tmp_file.data, NEW, (size_t)len);
 }
 
@@ -563,6 +602,7 @@ static void testLoadWhenRenameKeepsFailing() {
   boot();
   CHECK(bf.in_tmp && !bf.part && !bf.hold && bf.size == (long)strlen(OLDER) && strcmp(ram, OLDER) == 0);
   CHECK(holds(tmp_file, OLDER) && !main_file.exists);   // read in place: nothing removed, truncated or written
+  CHECK(bf.resave);   // a save at once: if the rename failed after its first step, /msgs is the temp file's twin
   CHECK(strcmp(swapFlags(bf), " only-in-tmp") == 0);
   char log[MAXLEN + 1];
   snprintf(log, sizeof(log), "%s%s", ram, LATER + strlen(OLDER));
@@ -593,7 +633,7 @@ static void testPartialTmpIsNeverRenamedIn() {
       FakeFile partial = tmp_file;
       renames_fail = rf;
       boot();
-      CHECK(bf.in_tmp && bf.part && !bf.hold && bf.size == t && got == t);
+      CHECK(bf.in_tmp && bf.part && !bf.hold && !bf.resave && bf.size == t && got == t);
       CHECK(strlen(ram) == (size_t)t / REC * REC && strncmp(ram, NEW, strlen(ram)) == 0);   // its whole records
       CHECK(same(tmp_file, partial) && !main_file.exists);                                  // untouched
       CHECK(strcmp(swapFlags(bf), " only-in-tmp partial") == 0);
@@ -701,8 +741,8 @@ static void testLoadFailedQuery() {
         CHECK(saveTouchesNothing());
         char line[200];
         CHECK(swapNote(bf, got, line, sizeof(line)) && strstr(line, "can't tell") && strstr(line, "nothing saved"));
-      } else {
-        CHECK(strcmp(ram, OLD) == 0 && holds(main_file, OLD));
+      } else {   // /msgs read whole, and a temp file may be beside it: saved again at once
+        CHECK(strcmp(ram, OLD) == 0 && holds(main_file, OLD) && bf.resave);
       }
       clearFaults();
       boot();
@@ -728,7 +768,7 @@ static void testReadErrorIsNotTheEnd() {
         renames_fail = rf;
         const char* complete = s == TMP_ONLY ? OLDER : OLD;
         boot();
-        CHECK(bf.hold == HOLD_READ && bf.in_tmp == in_tmp && got < (long)strlen(complete) &&
+        CHECK(bf.hold == HOLD_READ && bf.in_tmp == in_tmp && !bf.resave && got < (long)strlen(complete) &&
               strncmp(ram, complete, strlen(ram)) == 0);
         CHECK(holds(in_tmp ? tmp_file : main_file, complete));
         clearFaults();   // renames work again
@@ -781,8 +821,8 @@ static void testRepeatedBoots() {
 }
 
 // One failed operation or a power cut anywhere in the boot, for every start state, with renames working or not:
-// nothing complete is lost, a temp file is read only when /msgs is gone, what is read is the complete copy unless a
-// hold says it isn't (then the session's saves write nothing), and the next boot reads the complete copy.
+// nothing complete is lost, a temp file is read only when /msgs is not there, what is read is the complete copy
+// unless a hold says it isn't (then the session's saves write nothing), and the next boot reads the complete copy.
 static void testLoadFaultAnywhere() {
   const Start starts[] = { OLD_ONLY, NOTHING, OLD_AND_TORN_TMP, TMP_ONLY };
   const Fault faults[] = { FAIL, CUT };
@@ -855,9 +895,10 @@ static void testWhole() {
   CHECK(swapWhole(m, 96 * 188) && !swapWhole(m, 96 * 188 + 1) && !swapWhole(m, 97 * 188));
 }
 
-// The boot line and the health line say what was read, never more: a whole /msgs has neither.
+// The boot line and the health line say what was read, never more: a whole /msgs has neither. The longest line fits
+// store.cpp's 256 bytes.
 static void testNotes() {
-  char line[200];
+  char line[256];
   SwapFile f = fileOf("/msgs", REC, 0, MAX_RECS);
   f.size = 21;
   CHECK(!swapNote(f, 21, line, sizeof(line)) && strcmp(swapFlags(f), "") == 0);
@@ -884,29 +925,55 @@ static void testNotes() {
   r.renamed = true;
   CHECK(swapNote(r, 21, line, sizeof(line)) && strstr(line, "finished a save") &&
         strstr(line, "/msgs.tmp renamed in") && strcmp(swapFlags(r), "") == 0);
-  SwapFile g = fileOf("/msgs", REC, 0, MAX_RECS);   // a name with its data gone: what was before kept
+  SwapFile g = fileOf("/msgs", REC, 0, MAX_RECS);   // a name whose data read as missing: kept, held
   g.size = 21;
   g.gone = GONE_PATH;
-  CHECK(swapNote(g, 6, line, sizeof(line)) && strstr(line, "/msgs: its data were gone") &&
-        strstr(line, "6 of 21 bytes kept") && strcmp(swapFlags(g), " lost") == 0);
-  CHECK(swapNote(g, 0, line, sizeof(line)) && strstr(line, "nothing of it kept"));
-  g.gone = GONE_TMP;
-  CHECK(swapNote(g, 6, line, sizeof(line)) && strstr(line, "/msgs.tmp: its data were gone"));
   g.hold = HOLD_READ;
+  CHECK(swapNote(g, 6, line, sizeof(line)) && strstr(line, "/msgs: data read as missing after 6 of 21 bytes") &&
+        strstr(line, "a power cut in a save or in the file system's page moves; may be whole on flash") &&
+        strstr(line, "kept, nothing saved before the next boot, which reads it again") &&
+        strcmp(swapFlags(g), " gone held") == 0);
+  g.hold = HOLD_UNKNOWN;
+  CHECK(swapNote(g, 0, line, sizeof(line)) && strstr(line, "after 0 of 21") && strstr(line, "can't be sized"));
+  g.gone = GONE_TMP;
+  g.hold = HOLD_READ;
+  CHECK(swapNote(g, 6, line, sizeof(line)) && strstr(line, "/msgs.tmp: data read as missing"));
+  SwapFile w = fileOf("/quick", REC, 0, MAX_RECS);   // the longest: the longest name, numbers and clauses
+  w.size = 18048;
+  w.gone = GONE_TMP;
+  w.hold = HOLD_UNKNOWN;
+  CHECK(swapNote(w, 18047, line, sizeof(line)) && strlen(line) < sizeof(line) - 1 &&
+        strstr(line, "can't be sized"));
+  w.gone = GONE_PATH;
+  w.renamed = false;
+  w.in_tmp = true;
+  w.hold = HOLD_NONE;
+  w.part = false;
+  CHECK(swapNote(w, 18048, line, sizeof(line)) && strlen(line) < sizeof(line) - 1 && strstr(line, "saves wait"));
   g.in_tmp = g.part = true;
-  CHECK(strcmp(swapFlags(g), " only-in-tmp partial lost held") == 0);
+  CHECK(strcmp(swapFlags(g), " only-in-tmp partial gone held") == 0);
+  g = fileOf("/msgs", REC, 0, MAX_RECS);   // a whole temp file read instead
+  g.size = 36;
+  g.gone = GONE_PATH;
+  g.renamed = true;
+  CHECK(swapNote(g, 36, line, sizeof(line)) && strstr(line, "/msgs.tmp, a whole save written after it, read instead "
+        "and renamed in") && !strstr(line, "finished a save") && strcmp(swapFlags(g), " gone") == 0);
 }
 
-// ---- the message log over saves and boots (store.cpp's glue: msgsSave() and msgsLoad() around these functions).
+// ---- the message log over saves and boots (store.cpp's glue: msgsSave() and msgsLoad() around these functions; a
+// boot that asks for it (resave) saves at once, as msgsLoad()'s msgsChanged() does within 5 s).
 // Records are 4 bytes ("m001"), at most 12; the log in RAM only grows (no deletions here). Everything a boot loaded
 // or a save completed with is owed: it must stay on flash until a completed save holds it. Checked at every step:
 //   a completed save holds everything owed;
 //   a boot without a hold loads everything owed;
-//   after every boot, a boot with no faults (on a copy of the flash) would load everything owed;
+//   after every boot, a boot with no faults (on a copy of the flash, once the collection relinked what it moved)
+//   would load everything owed;
 //   while a hold lasts, saves don't touch the flash.
 // One loss is expected, and counted apart (residue): a save that deletes the data of twins (it removes the temp file
-// once the log is in RAM) and is then stopped by a reset before it completes: what only RAM held is gone. Every
-// sequence ends with a check that saving goes on: with no faults, a boot, a save of one more message, a boot.
+// once the log is in RAM) and is then stopped by a reset before it completes: what only RAM held is gone, and what
+// is left reads as missing, so the boots hold it (stuck: the saves stop until a decision to replace it). Every other
+// sequence ends with a check that saving goes on: with no faults, once a collection relinked what it moved, a boot, a
+// save of one more message, a boot.
 
 #define LREC 4
 #define LMAX 12
@@ -915,6 +982,8 @@ static Log lram, owed, committed;   // committed: the last completed save (what 
 static SwapFile lf;                 // the session's file: what its boot found
 static int violations = 0;
 static bool residue = false;        // the sequence lost what only RAM held (above)
+static bool ram_reset = false;      // a reset came while the log was only in RAM (the two faults of the residue)
+static bool needed_heal = false;    // the last logResumes() went on only once a collection relinked moved pages
 static const char* violation = "";
 
 static bool logHas(const Log& l, int id) {
@@ -944,7 +1013,7 @@ static void logFresh() {
   setFile(tmp_file, NULL);
   clearFaults();
   lram.n = owed.n = committed.n = 0;
-  exposed = residue = false;
+  exposed = residue = ram_reset = false;
   violations = 0;
   violation = "";
   lf = fileOf("/msgs", LREC, 0, LMAX);
@@ -987,6 +1056,7 @@ static void logProbe(Log& pl) {   // what a boot with no faults would load, on a
   fault = NONE;
   renames_fail = read_fails_open = false;
   tmp_size_fails = 0;
+  heal();   // what an interrupted page move left is on flash all the same
   SwapFile p;
   logLoad(p, pl);
   main_file = m;
@@ -1000,33 +1070,39 @@ static void logProbe(Log& pl) {   // what a boot with no faults would load, on a
   fault = keep_f;
 }
 static void logBoot() {   // a reset with the faults armed for it; a boot cut short is followed by one more
-  bool ram_only = exposed;   // the log was only in RAM: the reset lost it (counted apart: residue)
-  exposed = false;
-  logLoad(lf, lram);
-  if (cut_at >= 0) {
-    clearFaults();
+  for (;;) {
+    bool ram_only = exposed;   // the log was only in RAM: the reset lost it (counted apart: residue)
+    exposed = false;
+    if (ram_only) ram_reset = true;
     logLoad(lf, lram);
+    bool loaded = cut_at < 0;   // the load went through (its save may not)
+    Log pl;
+    if (ram_only) {   // owed from here: what the flash still holds, and what was loaded
+      logProbe(pl);
+      if (!logHolds(pl, owed) || (loaded && !lf.hold && !logHolds(lram, owed))) residue = true;
+      owed = pl;
+    } else if (loaded && !lf.hold && !logHolds(lram, owed)) {
+      flag("a boot without a hold lost a record");
+    }
+    if (loaded) logUnion(owed, lram);
+    if (lf.resave && loaded) logSave();   // msgsLoad(): saved again at once
+    logProbe(pl);   // a boot with no faults, on a copy of the flash, would load everything owed
+    if (!exposed && !logHolds(pl, owed)) flag("the flash lost a record");   // exposed: in RAM, a save under way
+    if (cut_at < 0) return;
+    clearFaults();
   }
-  Log pl;
-  if (ram_only) {   // owed from here: what the flash still holds, and what was loaded
-    logProbe(pl);
-    if (!logHolds(pl, owed) || (!lf.hold && !logHolds(lram, owed))) residue = true;
-    owed = pl;
-    logUnion(owed, lram);
-    return;
-  }
-  if (!lf.hold && !logHolds(lram, owed)) flag("a boot without a hold lost a record");
-  logUnion(owed, lram);
-  logProbe(pl);   // a boot with no faults, on a copy of the flash, would load everything owed
-  if (!logHolds(pl, owed)) flag("the flash lost a record");
 }
-static bool logResumes() {   // no faults: a boot, a save of one more message, a boot that loads it
+// No faults: a collection relinks what it moved, then a boot, a save of one more message, a boot.
+static bool logResumes() {
   clearFaults();
+  bool moved = main_file.relocated || tmp_file.relocated;
+  heal();
   logBoot();
   logAdd(999);
   bool ok = !lf.hold && logSave();
   clearFaults();
   logBoot();
+  needed_heal = moved;
   return ok && !lf.hold && lram.n == committed.n && logHolds(lram, committed);
 }
 
@@ -1155,10 +1231,10 @@ static int logSaveOps() {   // the operations a fault-free save from here takes 
 }
 
 // A save cut between its rename's two steps, or with that step failing, and the boot's recovery rename cut there:
-// /msgs and /msgs.tmp name one file. The boot reads /msgs and changes nothing; the next save removes the temp file
-// (deleting the data both name) with the log in RAM and writes it again. Before, the boot removed the temp file, the
-// read of /msgs found no data, the saves were held, and every later boot found the same: the log lost, never saved
-// again (and /prefs: onboarding at every boot).
+// /msgs and /msgs.tmp name one file. The boot reads /msgs, changes nothing, and asks for a save at once (resave), which
+// removes the temp file (deleting the data both name) with the log in RAM and writes it again. Before, the boot
+// removed the temp file, the read of /msgs found no data, the saves were held, and every later boot found the same:
+// the log lost, never saved again (and /prefs: onboarding at every boot).
 static void testTwoNames() {
   for (int way = 0; way < 3; way++) {
     logFresh();
@@ -1177,26 +1253,29 @@ static void testTwoNames() {
       renames_fail = true;
       CHECK(!logSave());
       faultAt(CUT, 3);   // size, size, rename: its new name, then the old one deleted
+      logLoad(lf, lram);
+      CHECK(twins);
     }
-    logBoot();
-    CHECK(lram.n == 6 && !lf.hold && lf.gone == GONE_NONE);
-    if (way != 1) CHECK(twins);   // the boot changed nothing
+    clearFaults();
     FakeFile m = main_file, t = tmp_file;
-    for (int i = 0; i < 2; i++) {   // more boots before any save: the same
-      clearFaults();
-      logBoot();
-      CHECK(lram.n == 6 && !lf.hold && same(m, main_file) && same(t, tmp_file));
+    for (int i = 0; i < 2; i++) {   // the boot changes nothing on flash, and asks for a save if there are two names
+      logLoad(lf, lram);
+      CHECK(lram.n == 6 && !lf.hold && lf.gone == GONE_NONE && lf.resave == (way != 1));
+      CHECK(same(m, main_file) && same(t, tmp_file));
     }
+    logBoot();   // msgsLoad(), and its save
+    CHECK(lram.n == 6 && !twins && !tmp_file.exists && holds(main_file, "m001m002m003m004m005m006"));
     logAdd(7);
-    CHECK(logSave() && !twins && !tmp_file.exists);
+    CHECK(logSave());
     clearFaults();
     logBoot();
-    CHECK(lram.n == 7 && violations == 0);
+    CHECK(lram.n == 7 && !lf.resave && violations == 0);
     if (violations) printf("  two names (%d): %s\n", way, violation);
   }
   start(OLD_ONLY);   // the temp file can't be removed: nothing is written over it (it may be /msgs's other name; on
   setTwins(OLD);     // SPIFFS a name written over keeps the object it shares, and removing /msgs could then delete
   boot();            // the new data)
+  CHECK(bf.resave);
   tmp_remove_fails = true;
   CHECK(!swapSave(FS, bf, NEW, strlen(NEW)) && holds(main_file, OLD) && holds(tmp_file, OLD) && twins);
   tmp_remove_fails = false;
@@ -1205,14 +1284,72 @@ static void testTwoNames() {
   start(OLD_ONLY);
   setTwins(OLD);
   boot();
-  CHECK(!bf.hold && strcmp(ram, OLD) == 0 && twins);
-  CHECK(swapSave(FS, bf, NEW, strlen(NEW)) && holds(main_file, NEW) && !tmp_file.exists);
+  CHECK(!bf.hold && bf.resave && strcmp(ram, OLD) == 0 && twins);
+  CHECK(swapSave(FS, bf, OLD, strlen(OLD)) && holds(main_file, OLD) && !tmp_file.exists);
   base = "/msgs";
+  const Start no_tmp[] = { OLD_ONLY, NOTHING };   // no temp file beside it: no save asked for
+  for (Start st : no_tmp) {
+    start(st);
+    boot();
+    CHECK(!bf.resave);
+  }
+  start(OLD_ONLY);   // ... nor when /msgs wasn't read whole (a save would write less than it holds)
+  setFile(tmp_file, "the new l");
+  faultOn(FAIL, READ, "/msgs");
+  boot();
+  CHECK(bf.hold == HOLD_READ && !bf.resave);
+  start(OLD_ONLY);
+  setFile(main_file, "the new l+");   // not a whole save: its whole records read, unchecked
+  setFile(tmp_file, "the new l");
+  boot();
+  CHECK(bf.part && !bf.resave);
+}
+
+// Two names of the log left by a rename cut, and the collection run by other files' writes before any save of the
+// log: it moves the pages they share and rewrites one name's index, so the other reads as missing. The boot that
+// saves at once ends the two names before that (resave); and a boot that finds them split reads the whole name, the
+// temp file in place before /msgs is removed (removing a stale /msgs deletes the data both name), and saves it again.
+static void testTwoNamesSplitByCollection() {
+  const char* LOG6 = "m001m002m003m004m005m006";
+  for (int stale = 0; stale < 2; stale++) {
+    logFresh();
+    for (int i = 1; i <= 5; i++) logAdd(i);
+    CHECK(logSave());
+    logAdd(6);
+    faultAt(CUT, logSaveOps() - 1);
+    CHECK(!logSave() && twins);
+    clearFaults();
+    split(stale ? tmp_file : main_file, 5);   // before the first boot
+    Snap x = snap();
+    logLoad(lf, lram);
+    CHECK(lram.n == 6 && !lf.hold && lf.resave);
+    if (!stale) CHECK(lf.gone == GONE_PATH && lf.renamed && main_file.readable == 0 && exposed);   // in RAM only now
+    restore(x);
+    logBoot();
+    CHECK(lram.n == 6 && holds(main_file, LOG6) && !tmp_file.exists && violations == 0);
+    CHECK(logResumes() && violations == 0);
+  }
+  logFresh();   // the boot that found the two names saves them away; boots and other files' writes after it
+  for (int i = 1; i <= 5; i++) logAdd(i);
+  CHECK(logSave());
+  logAdd(6);
+  faultAt(CUT, logSaveOps() - 1);
+  CHECK(!logSave() && twins);
+  clearFaults();
+  logBoot();
+  CHECK(!twins && holds(main_file, LOG6));
+  for (int i = 0; i < 3; i++) {
+    split(main_file, 5);   // nothing to split now
+    logBoot();
+    CHECK(lram.n == 6 && !lf.hold && holds(main_file, LOG6));
+  }
+  CHECK(violations == 0);
 }
 
 // The save that writes a two-names file again, stopped at each step by a second power cut: until it completes the
-// log is only in RAM, so what the next boot loads may be less (both faults needed: the residue). Never held: the boot
-// removes a name whose data are gone and saving goes on.
+// log is only in RAM, and what is left on flash may read as missing (both faults needed: the residue). Such a file is
+// held, not replaced: the saves stop until a decision to replace it, and the boot line and the "!" say so. Where the
+// cut left a whole temp file, or nothing missing, saving goes on.
 static void testSecondCutInTheRewrite() {
   const int torns[] = { -1, 0, 2, 9 };
   logFresh();
@@ -1221,12 +1358,13 @@ static void testSecondCutInTheRewrite() {
   logAdd(6);
   faultAt(CUT, logSaveOps() - 1);
   CHECK(!logSave() && twins);
-  logBoot();
-  CHECK(lram.n == 6 && !lf.hold);
+  clearFaults();
+  logLoad(lf, lram);   // the boot, before its save
+  CHECK(lram.n == 6 && !lf.hold && lf.resave);
   logAdd(7);
   Snap x = snap();
   int n = logSaveOps();
-  int lost = 0;
+  int lost = 0, kept = 0;
   for (int k = 0; k <= n; k++) {
     for (int t : torns) {
       restore(x);
@@ -1234,127 +1372,185 @@ static void testSecondCutInTheRewrite() {
       torn = t;
       bool ok = logSave();
       logBoot();
-      CHECK(!lf.hold);
       if (lram.n < 6) {
         lost++;
-        CHECK(residue && lf.gone != GONE_NONE);
-        char line[200];
-        CHECK(swapNote(lf, (long)lram.n * LREC, line, sizeof(line)) && strstr(line, "gone"));
+        CHECK(residue && lf.hold && lf.gone != GONE_NONE);
+        char line[300];
+        CHECK(swapNote(lf, (long)lram.n * LREC, line, sizeof(line)) && strstr(line, "read as missing") &&
+              strstr(line, "nothing saved before the next boot"));
+        Snap y = snap();
+        clearFaults();
+        logAdd(8);
+        CHECK(!logSave() && ops == 0);   // held: nothing written over what is left
+        restore(y);
+        CHECK(!logResumes());   // for good: what was only in RAM is gone, and what is left reads as missing
+      } else {
+        kept++;
+        if (ok) CHECK(lram.n == 7);
+        CHECK(logResumes());
       }
-      if (ok) CHECK(lram.n == 7);
-      CHECK(logResumes());
       CHECK(violations == 0);
     }
   }
-  CHECK(lost > 0);   // the window is there (the model says so too)
+  CHECK(lost > 0 && kept > 0);   // the window is there (the model says so too)
 }
 
-// A name listed with its data gone is not uncertain but lost: its records read before the gap are kept, on flash too
-// until a save replaces it, or the temp file written after the loss is read instead; saves go on, and the boot line
-// and the health line say so.
-static void testGoneIsLost() {
-  char line[200];
-  start(OLD_ONLY);   // /msgs gone after 7 bytes, nothing else: its 2 whole records, and the name, kept
-  main_file.readable = 7;
-  boot();
-  CHECK(!bf.hold && bf.gone == GONE_PATH && got == 6 && strncmp(ram, OLD, 6) == 0 && main_file.exists);
-  CHECK(strcmp(swapFlags(bf), " lost") == 0);
-  CHECK(swapNote(bf, got, line, sizeof(line)) && strstr(line, "/msgs: its data were gone") &&
-        strstr(line, "6 of 21 bytes kept"));
-  boot();   // a boot before any save: the same
-  CHECK(!bf.hold && bf.gone == GONE_PATH && got == 6 && strncmp(ram, OLD, 6) == 0);
-  CHECK(swapSave(FS, bf, NEW, strlen(NEW)) && holds(main_file, NEW) && !tmp_file.exists);
-  CHECK(strcmp(swapFlags(bf), "") == 0);
-  start(OLD_ONLY);   // gone before a whole record: nothing kept, the name removed
-  main_file.readable = 2;
-  boot();
-  CHECK(!bf.hold && bf.gone == GONE_PATH && got == 0 && !main_file.exists);
-  CHECK(swapNote(bf, got, line, sizeof(line)) && strstr(line, "nothing of it kept"));
-  CHECK(swapSave(FS, bf, NEW, strlen(NEW)) && holds(main_file, NEW));
-  start(OLD_ONLY);   // ... and removing it fails: no matter, the save removes it
-  main_file.readable = 2;
-  faultOn(FAIL, REMOVE, "/msgs");
-  boot();
-  CHECK(fault_used && !bf.hold && got == 0 && main_file.exists);
-  CHECK(swapSave(FS, bf, NEW, strlen(NEW)) && holds(main_file, NEW));
-  start(OLD_ONLY);   // gone entirely, and a whole temp file written after the loss: read from there (renamed in)
-  main_file.readable = 0;
-  setFile(tmp_file, NEW);
-  boot();
-  CHECK(!bf.hold && bf.gone == GONE_PATH && bf.renamed && strcmp(ram, NEW) == 0 && holds(main_file, NEW) &&
-        !tmp_file.exists);
-  CHECK(swapNote(bf, got, line, sizeof(line)) && strstr(line, "gone") && strstr(line, "renamed in"));
-  start(OLD_ONLY);   // ... also when records of /msgs were read: the whole temp file holds them (written from RAM)
-  main_file.readable = 7;
-  setFile(tmp_file, NEW);
-  boot();
-  CHECK(!bf.hold && bf.renamed && strcmp(ram, NEW) == 0 && holds(main_file, NEW) && !tmp_file.exists);
-  start(OLD_ONLY);   // ... a temp file whose write was cut, nothing of /msgs read: its whole records, kept in place
-  main_file.readable = 0;
-  setFile(tmp_file, "the new l+");
-  boot();
-  CHECK(!bf.hold && bf.gone == GONE_PATH && bf.in_tmp && bf.part && got == 10 && !main_file.exists);
-  CHECK(holds(tmp_file, "the new l+"));
-  start(OLD_ONLY);   // ... a cut temp file, records of /msgs read: those kept (the cut save completed nothing)
-  main_file.readable = 7;
-  setFile(tmp_file, "the new l+");
-  boot();
-  CHECK(!bf.hold && !bf.in_tmp && got == 6 && main_file.exists);
-  CHECK(swapSave(FS, bf, NEW, strlen(NEW)) && holds(main_file, NEW) && !tmp_file.exists);
-  start(OLD_ONLY);   // ... the temp file's query fails: it may be the copy, so both names kept, the saves held
-  main_file.readable = 0;
+// A name listed whose data read as missing may be whole on flash (the collection's page move cut part-way): it is
+// kept and held, its whole records before the gap read, nothing removed or written; a later collection relinks it and
+// the boot after that reads it whole. Only a temp file that is a whole save, not empty, is read instead (in place,
+// then /msgs removed and it renamed in, and saved again at once). The boot line and the health line say so.
+static void testMissingIsHeld() {
+  char line[300];
+  for (int off = 0; off <= 7; off += 7) {   // /msgs reading as missing from byte 0, or 7: kept, held
+    start(OLD_ONLY);
+    relocate(main_file, (size_t)off);
+    FakeFile m = main_file;
+    boot();
+    CHECK(bf.hold == HOLD_READ && bf.gone == GONE_PATH && got == off / REC * REC && same(m, main_file));
+    CHECK(strncmp(ram, OLD, (size_t)got) == 0 && !bf.resave);
+    CHECK(strcmp(swapFlags(bf), " gone held") == 0);   // 2 whole records, or none: whole saves of their own
+    CHECK(swapNote(bf, got, line, sizeof(line)) && strstr(line, "/msgs: data read as missing") &&
+          strstr(line, "page moves") && strstr(line, "kept, nothing saved before the next boot"));
+    clearFaults();
+    CHECK(saveTouchesNothing());
+    boot();   // the same until a collection relinks it
+    CHECK(bf.hold == HOLD_READ && same(m, main_file));
+    heal();
+    boot();
+    CHECK(!bf.hold && bf.gone == GONE_NONE && strcmp(ram, OLD) == 0);
+  }
+  for (int off = 0; off <= 7; off += 7) {   // " partial" says what was read, not the size listed: 22 bytes listed,
+    start(OLD_ONLY);                         // missing from byte 0 or 7 (0 or 2 whole records read: whole saves)
+    setFile(main_file, "the old log, complete+");
+    relocate(main_file, (size_t)off);
+    boot();
+    CHECK(bf.hold == HOLD_READ && got == off / REC * REC && strcmp(swapFlags(bf), " gone held") == 0);
+  }
+  const char* partial_tmps[] = { "", "the new l+", "t" };   // a temp file that isn't a whole save, or is empty
+  for (const char* pt : partial_tmps) {
+    start(OLD_ONLY);
+    relocate(main_file, 0);
+    setFile(tmp_file, pt);
+    FakeFile m = main_file, t = tmp_file;
+    boot();
+    CHECK(bf.hold == HOLD_READ && got == 0 && same(m, main_file) && same(t, tmp_file) && !bf.in_tmp);
+    heal();
+    boot();
+    CHECK(!bf.hold && strcmp(ram, OLD) == 0 && bf.resave);
+  }
+  start(OLD_ONLY);   // the temp file's query fails: it may be the copy, both kept
+  relocate(main_file, 0);
   setFile(tmp_file, NEW);
   tmp_size_fails = 1;
   boot();
-  CHECK(bf.hold == HOLD_UNKNOWN && bf.gone == GONE_PATH && got == 0 && holds(tmp_file, NEW) && main_file.exists);
-  CHECK(swapNote(bf, got, line, sizeof(line)) && strstr(line, "gone") && strstr(line, "next boot"));
+  CHECK(bf.hold == HOLD_UNKNOWN && bf.gone == GONE_PATH && holds(tmp_file, NEW) && main_file.exists);
+  CHECK(swapNote(bf, got, line, sizeof(line)) && strstr(line, "read as missing") && strstr(line, "can't be sized"));
   clearFaults();
   CHECK(saveTouchesNothing());
+  start(OLD_ONLY);   // a whole temp file, not empty, written after it: read in place, /msgs removed, renamed in
+  main_file.readable = 0;   // (on SPIFFS: a save's that had removed /msgs's other name, then was cut)
+  setFile(tmp_file, NEW);
   boot();
-  CHECK(!bf.hold && strcmp(ram, NEW) == 0);
-  start(OLD_ONLY);   // ... /msgs can't be removed to rename the temp file in: held, the next boot tries again
+  CHECK(!bf.hold && bf.gone == GONE_PATH && bf.renamed && bf.resave && strcmp(ram, NEW) == 0);
+  CHECK(holds(main_file, NEW) && !tmp_file.exists);
+  CHECK(swapNote(bf, got, line, sizeof(line)) && strstr(line, "read as missing") &&
+        strstr(line, "/msgs.tmp, a whole save written after it, read instead and renamed in"));
+  CHECK(swapSave(FS, bf, NEW, strlen(NEW)) && holds(main_file, NEW) && strcmp(swapFlags(bf), "") == 0);
+  start(OLD_ONLY);   // ... its rename failing: read there, the save renames it in
   main_file.readable = 0;
   setFile(tmp_file, NEW);
-  faultOn(FAIL, REMOVE, "/msgs");
+  renames_fail = true;
   boot();
-  CHECK(bf.hold == HOLD_READ && bf.gone == GONE_PATH && main_file.exists && holds(tmp_file, NEW));
-  CHECK(swapNote(bf, got, line, sizeof(line)) && strstr(line, "gone") && strstr(line, "next boot"));
+  CHECK(!bf.hold && bf.in_tmp && !main_file.exists && holds(tmp_file, NEW) && strcmp(ram, NEW) == 0);
+  clearFaults();
+  CHECK(swapSave(FS, bf, NEW, strlen(NEW)) && holds(main_file, NEW) && !tmp_file.exists);
+  for (int way = 0; way < 3; way++) {   // ... /msgs can't be removed, or the temp file can't be read whole: held, both
+    start(OLD_ONLY);                     // kept, what was read of /msgs in RAM (not the temp file, which a boot that
+    relocate(main_file, 7);              // reads /msgs whole drops, as any save that stopped)
+    setFile(tmp_file, NEW);
+    if (way == 0) faultOn(FAIL, REMOVE, "/msgs");
+    if (way == 1) faultOn(FAIL, READ, "/msgs.tmp");
+    if (way == 2) tmp_file.readable = 6;
+    FakeFile m = main_file, t = tmp_file;
+    boot();
+    CHECK(bf.hold == HOLD_READ && bf.gone == GONE_PATH && !bf.in_tmp && !bf.resave && got == 6);
+    CHECK(strncmp(ram, OLD, 6) == 0 && same(m, main_file) && same(t, tmp_file));
+    CHECK(swapNote(bf, got, line, sizeof(line)) && strstr(line, "/msgs: data read as missing after 6 of 21"));
+    clearFaults();
+    CHECK(saveTouchesNothing());
+  }
+  for (int rf = 0; rf < 2; rf++) {   // the temp file, the only copy, reading as missing (renames failing or not)
+    start(TMP_ONLY);
+    relocate(tmp_file, 4);
+    renames_fail = rf;
+    boot();
+    CHECK(bf.hold == HOLD_READ && bf.gone == (rf ? GONE_TMP : GONE_PATH) && bf.in_tmp == rf && !bf.renamed);
+    CHECK(got == 3 && !bf.resave && (rf ? tmp_file.exists && !main_file.exists : main_file.exists && !tmp_file.exists));
+    CHECK(strcmp(swapFlags(bf), rf ? " only-in-tmp gone held" : " gone held") == 0);
+    CHECK(swapNote(bf, got, line, sizeof(line)) && strstr(line, rf ? "/msgs.tmp: data read as missing" :
+                                                                     "/msgs: data read as missing"));
+    clearFaults();
+    CHECK(saveTouchesNothing());
+    heal();
+    boot();
+    CHECK(!bf.hold && strcmp(ram, OLDER) == 0);
+  }
+  base = "/prefs";   // /prefs the same: never its defaults saved over it
+  start(OLD_ONLY);
+  relocate(main_file, 0);
+  boot();
+  CHECK(bf.hold == HOLD_READ && got == 0);
   clearFaults();
   CHECK(saveTouchesNothing());
-  boot();
-  CHECK(!bf.hold && strcmp(ram, NEW) == 0);
-  for (int rf = 0; rf < 2; rf++) {   // the temp file, the only copy, gone (renames failing or not): records kept
-    start(TMP_ONLY);
-    tmp_file.readable = 4;
-    renames_fail = rf;
-    boot();
-    CHECK(!bf.hold && bf.gone == (rf ? GONE_TMP : GONE_PATH) && bf.in_tmp == rf && !bf.renamed && got == 3);
-    CHECK(rf ? tmp_file.exists && !main_file.exists : main_file.exists && !tmp_file.exists);
-    CHECK(strcmp(swapFlags(bf), rf ? " only-in-tmp lost" : " lost") == 0);
-    clearFaults();   // renames work: the session that read it renames it in, and replaces it
-    CHECK(swapSave(FS, bf, NEW, strlen(NEW)) && holds(main_file, NEW) && !tmp_file.exists);
+  base = "/msgs";
+}
+
+// The collection running inside a save's write (the partition in its steady state), cut while it moved a page of
+// /msgs: /msgs reads as missing from that page with its data whole on flash, and the temp file is 0 bytes or cut.
+// The boot holds (nothing removed, nothing renamed over it) until a collection relinks it; then saving goes on.
+// Before, the boot removed /msgs, or renamed the empty temp file over it, or kept the records before the page and
+// saved over the rest.
+static void testInterruptedPageMove() {
+  for (int off = 0; off <= 6; off += 3) {
+    for (int t = 0; t <= 2; t += 2) {
+      logFresh();
+      for (int i = 1; i <= 5; i++) logAdd(i);
+      CHECK(logSave());
+      logBoot();
+      logAdd(6);
+      faultOn(CUT, WRITE, "/msgs.tmp");
+      torn = t;
+      gc_off = off;
+      CHECK(!logSave() && main_file.relocated);
+      logBoot();
+      CHECK(lf.hold == HOLD_READ && lf.gone == GONE_PATH && lram.n == off / LREC && main_file.exists);
+      logAdd(7);
+      CHECK(!logSave());   // held: touches nothing (logSave checks)
+      logBoot();
+      CHECK(lf.hold && violations == 0);
+      CHECK(logResumes() && needed_heal && violations == 0);
+      if (violations) printf("  page move (%d, %d): %s\n", off, t, violation);
+    }
   }
-  for (int rf = 0; rf < 2; rf++) {   // ... gone before a whole record: nothing kept, the name removed
-    start(TMP_ONLY);
-    tmp_file.readable = 0;
-    renames_fail = rf;
-    boot();
-    CHECK(!bf.hold && !bf.in_tmp && !bf.renamed && got == 0 && !main_file.exists && !tmp_file.exists);
-    CHECK(bf.gone == (rf ? GONE_TMP : GONE_PATH) && strcmp(swapFlags(bf), " lost") == 0);
-  }
-  start(NOTHING);   // after a loss, part says whether the records kept are a whole save, not the size listed
-  setFile(main_file, "the new l+");
-  main_file.readable = 7;
-  boot();
-  CHECK(!bf.hold && got == 6 && !bf.part && strcmp(swapFlags(bf), " lost") == 0);
 }
 
 // One fault for a save or a boot: none; a power cut at operation k (a write cut keeps 2 bytes); operation k failing;
-// or every rename failing.
+// or every rename failing. A save also: a power cut in its temp file's write while the collection moved a page of
+// /msgs (at byte 0, the write leaving 0 bytes; at byte 5, 2 bytes). A boot instead: before it, another file's save
+// was cut while the collection moved a page of /msgs (at 0, at 5) or /msgs.tmp (at 5); a completed collection split
+// two names of the log (/msgs or /msgs.tmp reading as missing from byte 5); or one relinked what an earlier one moved.
 #define SAVE_OPS 10
-#define BOOT_OPS 7
-#define SAVE_CHOICES (2 * SAVE_OPS + 2)
-#define BOOT_CHOICES (2 * BOOT_OPS + 2)
+#ifndef BOOT_OPS
+#define BOOT_OPS 15   // the boot's own operations and its save (resave)
+#endif
+#ifndef SAVE_MORE
+#define SAVE_MORE 2
+#endif
+#ifndef BOOT_MORE
+#define BOOT_MORE 6
+#endif
+#define SAVE_CHOICES (2 * SAVE_OPS + 2 + SAVE_MORE)
+#define BOOT_CHOICES (2 * BOOT_OPS + 2 + BOOT_MORE)
 static void arm(int choice, int nops) {
   clearFaults();
   if (choice == 0) return;
@@ -1363,8 +1559,22 @@ static void arm(int choice, int nops) {
     torn = 2;
   } else if (choice <= 2 * nops) {
     faultAt(FAIL, choice - 1 - nops);
-  } else {
+  } else if (choice == 2 * nops + 1) {
     renames_fail = true;
+  } else if (nops == SAVE_OPS) {
+    int x = choice - 2 * nops - 2;
+    faultOn(CUT, WRITE, "/msgs.tmp");
+    torn = x == 0 ? 0 : 2;
+    gc_off = x == 0 ? 0 : 5;
+  } else {
+    switch (choice - 2 * nops - 2) {
+      case 0: relocate(main_file, 0); break;
+      case 1: relocate(main_file, 5); break;
+      case 2: relocate(tmp_file, 5); break;
+      case 3: split(main_file, 5); break;
+      case 4: split(tmp_file, 5); break;
+      default: heal(); break;
+    }
   }
 }
 static void logStart(int s) {   // 0: nothing saved yet; 1: a completed save of three messages, booted
@@ -1377,13 +1587,14 @@ static void logStart(int s) {   // 0: nothing saved yet; 1: a completed save of 
 static int next_id;
 
 // Every fault sequence of SWEEP_SESSIONS sessions (each: a message, a save, a boot, each with one fault of the
-// choices above), from both start states. 2 sessions run here (93,312 sequences); 3 (about 20 million) by hand:
-// -DSWEEP_SESSIONS=3.
+// choices above), from both start states. 2 sessions run here (1,663,488 sequences); 3 (about 1.5 billion) only by
+// hand: -DSWEEP_SESSIONS=3. -DSAVE_MORE=0 -DBOOT_MORE=0 -DBOOT_OPS=7 leaves out the collection (the earlier sweep's
+// shape, with the boot's save cut only in its first operations).
 #ifndef SWEEP_SESSIONS
 #define SWEEP_SESSIONS 2
 #endif
 static void testExhaustiveSweep() {
-  long total = 0, bad = 0, res = 0, wedged = 0;
+  long total = 0, bad = 0, res = 0, stuck = 0, wedged = 0, healed = 0;
   const char* first = NULL;
   long combos = 1;
   for (int s = 0; s < SWEEP_SESSIONS; s++) combos *= (long)SAVE_CHOICES * BOOT_CHOICES;
@@ -1403,19 +1614,24 @@ static void testExhaustiveSweep() {
         arm(bc, BOOT_OPS);
         logBoot();
       }
-      if (!logResumes()) wedged++;
+      bool resumes = logResumes();
       total++;
       if (violations) {
         bad++;
         if (!first) first = violation;
-      } else if (residue) {
-        res++;
+      } else {
+        res += residue;
+        if (!resumes && ram_reset) stuck++;
+        else if (!resumes) wedged++;
+        else healed += needed_heal;
       }
     }
   }
   printf("  sweep: %ld of %ld fault sequences (%d sessions) break an invariant%s%s; %ld lose what only RAM held "
-         "(two faults: a rename cut part-way, then the save that writes the file again stopped); %ld stop saving\n",
-         bad, total, SWEEP_SESSIONS, first ? ": " : "", first ? first : "", res, wedged);
+         "(two faults: a rename cut part-way, then the save that writes the file again stopped); %ld stop saving after "
+         "a reset while the log was only in RAM (those two faults; held for good); %ld others stop saving; %ld resume "
+         "once a collection relinks moved pages\n",
+         bad, total, SWEEP_SESSIONS, first ? ": " : "", first ? first : "", res, stuck, wedged, healed);
   CHECK(bad == 0 && wedged == 0);
 }
 
@@ -1429,7 +1645,7 @@ static uint32_t rnd(uint32_t n) {
   return rng % n;
 }
 static void testSeededSweep() {
-  long total = 0, bad = 0, res = 0, wedged = 0;
+  long total = 0, bad = 0, res = 0, stuck = 0, wedged = 0, healed = 0;
   const char* first = NULL;
   for (int run = 0; run < 20000; run++) {
     logStart((int)rnd(2));
@@ -1452,17 +1668,21 @@ static void testSeededSweep() {
       if (rnd(8) == 0) tmp_size_fails = 1;
       logBoot();
     }
-    if (!logResumes()) wedged++;
+    bool resumes = logResumes();
     total++;
     if (violations) {
       bad++;
       if (!first) first = violation;
-    } else if (residue) {
-      res++;
+    } else {
+      res += residue;
+      if (!resumes && ram_reset) stuck++;
+      else if (!resumes) wedged++;
+      else healed += needed_heal;
     }
   }
-  printf("  seeded: %ld of %ld runs break an invariant%s%s; %ld lose what only RAM held; %ld stop saving\n", bad,
-         total, first ? ": " : "", first ? first : "", res, wedged);
+  printf("  seeded: %ld of %ld runs break an invariant%s%s; %ld lose what only RAM held; %ld stop saving after a "
+         "reset while the log was only in RAM; %ld others stop saving; %ld resume once a collection relinks moved "
+         "pages\n", bad, total, first ? ": " : "", first ? first : "", res, stuck, wedged, healed);
   CHECK(bad == 0 && wedged == 0);
 }
 
@@ -1532,8 +1752,10 @@ int main() {
   testFailedQueryThenCutWrite();
   testHistoryKeptAfterFailedBootRecovery();
   testTwoNames();
+  testTwoNamesSplitByCollection();
   testSecondCutInTheRewrite();
-  testGoneIsLost();
+  testMissingIsHeld();
+  testInterruptedPageMove();
   testThreeSessionSweep();
   testExhaustiveSweep();
   testSeededSweep();

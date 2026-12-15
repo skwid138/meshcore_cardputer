@@ -44,10 +44,13 @@ static long spiffsSize(const char* path) {
   return errno == ENOENT ? FILE_ABSENT : FILE_UNKNOWN;
 }
 
-// Why a read stopped short matters too (file_swap.h): ESP-IDF's SPIFFS sets ENOENT for a name it can't find and for
-// data pages already deleted (the name listed, its data gone: SPIFFS_ERR_DELETED, checked as pages are read); any
-// other failure, including pages reused since, is EIO. Arduino's File hides errno, so this reads through the VFS. A
-// read that fails part-way returns nothing of that call, so it reads a page at a time: what came before is kept.
+// Why a read stopped short matters too (file_swap.h): ESP-IDF's SPIFFS sets ENOENT for a name it can't find and for a
+// data page marked deleted (SPIFFS_ERR_DELETED, checked as pages are read: data gone, or moved by the garbage
+// collection with the file's index not yet rewritten); any other failure, including pages reused since, is EIO.
+// Arduino's File hides errno, so this reads through the VFS. A read that fails part-way returns nothing of that call,
+// so it reads one data page's worth at a time from the start, keeping each call on one page: what came before the
+// page that failed is kept.
+static const size_t PAGE_DATA = 251;   // CONFIG_SPIFFS_PAGE_SIZE 256 less SPIFFS's 5-byte packed page header
 static long spiffsRead(const char* path, void* dst, size_t len, uint8_t* how) {
   char full[40];
   snprintf(full, sizeof(full), "/spiffs%s", path);
@@ -59,7 +62,7 @@ static long spiffsRead(const char* path, void* dst, size_t len, uint8_t* how) {
   }
   size_t got = 0;
   while (got < len) {
-    ssize_t r = read(fd, (uint8_t*)dst + got, len - got < 256 ? len - got : 256);
+    ssize_t r = read(fd, (uint8_t*)dst + got, len - got < PAGE_DATA ? len - got : PAGE_DATA);
     if (r < 0) *how = errno == ENOENT ? READ_GONE : READ_FAILED;
     if (r <= 0) break;   // 0: its end
     got += (size_t)r;
@@ -78,7 +81,7 @@ static bool writeFile(SwapFile& f, const void* src, size_t len) { return swapSav
 // there and read (file_swap.h swapLoad); say so on serial when it wasn't. Returns the bytes read.
 static long loadFile(SwapFile& f, void* dest, size_t cap) {
   long got = swapLoad(SPIFFS_FILES, f, dest, cap);
-  char line[200];
+  char line[256];
   if (swapNote(f, got, line, sizeof(line))) Serial.println(line);
   return got;
 }
@@ -104,13 +107,13 @@ void prefsDefaults() {
 
 // A whole /prefs is a v1 file (it ends at reserved) or longer, up to this firmware's (store.h Prefs).
 static SwapFile prefs_file = { "/prefs", 1, offsetof(Prefs, auto_add), sizeof(Prefs), false, false, HOLD_NONE,
-                                FILE_ABSENT, GONE_NONE, false };
+                                FILE_ABSENT, GONE_NONE, false, false };
 
 void prefsLoad() {
   prefsDefaults();
   loadFile(prefs_file, &prefs, sizeof(prefs));   // a shorter (older) file leaves the newer fields at their defaults
   if (prefs.version != PREFS_VERSION) prefsDefaults();
-  if (prefs_file.gone) prefsSave();   // lost on flash (file_swap.h): saved again now, not at the next change
+  else if (prefs_file.resave) prefsSave();   // saved again now, not at the next change (file_swap.h resave)
 }
 
 static bool prefs_failed = false;   // the last save failed (storeNotSaving)
@@ -135,16 +138,16 @@ int quickCount() {
 
 static bool quick_failed = false;   // the last save failed (storeNotSaving)
 static SwapFile quick_file = { "/quick", sizeof(quick), 1, 1, false, false, HOLD_NONE, FILE_ABSENT, GONE_NONE,
-                                false };
+                                false, false };
 
 void quickLoad() {
   if (loadFile(quick_file, quick, sizeof(quick)) == (long)sizeof(quick)) {
     for (int i = 0; i < QUICK_COUNT; i++) quick[i][QUICK_LEN - 1] = 0;
+    if (quick_file.resave) quickSave();   // saved again now, not at the next change (file_swap.h resave)
     return;
   }
   memset(quick, 0, sizeof(quick));
   for (int i = 0; i < QUICK_COUNT; i++) StrHelper::strncpy(quick[i], QUICK_DEFAULTS[i], QUICK_LEN);
-  if (quick_file.gone) quickSave();   // lost on flash (file_swap.h): saved again now, not at the next change
 }
 
 void quickSave() {
@@ -244,7 +247,7 @@ void msgsDeleteConv(const uint8_t conv[]) {
 }
 
 static SwapFile msgs_file = { "/msgs", sizeof(Msg), 0, MSG_LOG_SIZE, false, false, HOLD_NONE, FILE_ABSENT,
-                               GONE_NONE, false };
+                               GONE_NONE, false, false };
 
 void msgsLoad() {
   long n = loadFile(msgs_file, msgs, sizeof(msgs)) / (long)sizeof(Msg);   // its whole records
@@ -252,7 +255,7 @@ void msgsLoad() {
     Msg& m = msgs[msg_count++];
     if (m.status == ST_SENDING) m.status = ST_FAILED;   // retries don't survive a reboot
   }
-  if (msgs_file.gone) msgsChanged();   // lost on flash (file_swap.h): what was kept is saved again soon
+  if (msgs_file.resave) msgsChanged();   // saved again soon (within 5 s), not at the next message (file_swap.h)
 }
 
 static void msgsSave(bool last) {   // last: no retry follows (power off)
