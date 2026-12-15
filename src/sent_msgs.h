@@ -6,32 +6,84 @@
 
 // ---- outgoing records: DM ACKs and channel repeats
 
-#define MAX_SENT_ACKS  16   // expected ACKs of recent DM attempts (each attempt has its own), oldest overwritten
+#define MAX_SENT_ACKS  16   // expected ACKs of recent DM attempts (each attempt has its own)
+// An expected ACK is kept for a lifetime that follows its attempt (ackLifetime), from when the attempt went out
+// (millis()); then it matches nothing. MeshCore estimates how long an attempt waits for its ACK (sendMessage's
+// est_timeout, which the app gets in RESP_CODE_SENT): 500 ms + 16 x the packet's airtime for a flood attempt, and
+// 500 ms + (6 x airtime + 250 ms) x (hops + 1) for a direct one (MyMesh.cpp calcFloodTimeoutMillisFor,
+// calcDirectTimeoutMillisFor). An entry is kept twice that: the wait, then as long again for a late ACK (delays on air
+// come in airtimes, as the estimate does: packets queued ahead, repeaters' retransmit delays). Bounded:
+// - at least ACK_LIFETIME_MS, so a late ACK still counts at the presets: a flood attempt there waits about a minute
+//   (a long DM at SF11, 125 kHz), and every attempt that waits up to 5 minutes gets this;
+// - at most ACK_LIFETIME_MAX_MS, which keeps the expiry window (timeLeft) far below 2^31 ms. That is longer than any
+//   attempt the engine can make waits (about 20 hours: a direct one over 63 hops at SF12, 7 kHz, CR 4/8, estimated),
+//   so an attempt never loses its entry while it still waits; past 12 hours of wait the late-ACK margin is cut.
+// An ACK later than that is dropped. The engine's own table of an app DM's ACKs has no lifetime (MyMesh.cpp
+// expected_ack_table): it still tells the app of a later ACK, so the app can show a DM delivered that this log doesn't
+// mark [ok]. (Likewise for an ambiguous ACK: the engine confirms its first match, this log marks neither.)
+#define ACK_LIFETIME_MS      600000UL     // 10 minutes
+#define ACK_LIFETIME_MAX_MS  86400000UL   // 24 hours
 #define ECHO_HASH_LEN  8    // MeshCore's MAX_HASH_SIZE: a packet hash, the same at every hop
 
 // A message is known by its conversation, sender timestamp and text: one second can carry several messages. The text
 // is kept as a 32-bit hash, so two different texts with the same hash, conversation and second can't be told apart:
 // an ACK of either marks both delivered (a typed one is then no longer retried), and repeats of either count on the
 // newer one. Accepted: about 2^-32 per such pair (logAppSend still compares the app's texts in full).
-struct SentAck { uint32_t ack, sender_ts, text_hash; uint8_t conv[CONV_ID_LEN]; };
+//
+// Only records of this session are marked or counted. An ACK marks, for each kind of sender that expected it (typed
+// here, the app), the newest record of its message of that kind, and any typed one still being retried; repeats count
+// on the newest record of the latest channel message of a kind that sent it. That is the record that expected it:
+// store.cpp loads the log before anything is sent, appends, and removes a conversation's oldest record first (or the
+// whole conversation), so an older record of the same message (loaded from flash: an earlier session's, with the
+// clock restarted from the same value) never comes first and is gone before it. A loaded record changes only when the
+// app sends that message again (logAppSend updates it), and a record whose direction is unknown (Msg.out other than
+// OUT_DEVICE or OUT_APP: damaged or another firmware's) never.
+enum { SENT_TYPED = 1, SENT_APP = 2 };   // kinds of sender of a message of ours (Msg.out OUT_DEVICE, OUT_APP)
+
+// An entry stays for its whole lifetime, also once its ACK has come (heard): its value is remembered, so another
+// message expecting the same value later is ambiguous too, and no copy of the first ACK can mark it. When the table
+// is full, a new entry takes, of the first kind there is, the one with the least time left:
+// - one whose ambiguous value another entry also holds: nothing is forgotten;
+// - a heard one: its value is forgotten (then, as for a copy heard after the lifetime, a copy of its ACK is taken
+//   for a later message with the same value);
+// - one still waited for: its ACK is then missed (a typed DM is retried, an app DM isn't marked);
+// - last, the only entry left of an ambiguous value. Forgetting it would let a copy of the ambiguous ACK mark a
+//   message expecting the value again (the app's attempt 4, a typed retry, the same text to another contact), and
+//   stop a typed one's retries.
+// So each ambiguous value kept costs one entry for attempts waiting for their ACK, for as long as it is kept (at
+// least ACK_LIFETIME_MS). With every entry such a value, one attempt waits at a time, and a new one makes the value
+// with the least time left forgotten, unless the new one expects that value itself: it then takes the value's entry
+// and keeps its end, if later.
+struct SentAck {
+  uint32_t ack, sender_ts, text_hash;
+  uint32_t expires;          // millis(): its lifetime after the attempt went out (the latest such, of its attempts)
+  uint8_t  conv[CONV_ID_LEN];
+  uint8_t  kinds : 2;        // SENT_*: who sent the message expecting it
+  uint8_t  ambiguous : 1;    // another message expected the same ACK value while this one was kept
+  uint8_t  heard : 1;        // its ACK came (or one that marked nothing, ambiguous) since an attempt last expected it
+};
 enum { ECHO_OFF, ECHO_WAIT_TX, ECHO_COUNT };
 
 struct SentState {
-  SentAck acks[MAX_SENT_ACKS];
-  int ack_next;
+  SentAck acks[MAX_SENT_ACKS];   // free: ack 0 (expired ones are freed)
   // our latest channel message, to count repeaters re-sending it (like the apps' "heard N repeats"): its packet hash
   // is taken when it is transmitted (echoTx), then received packets with that hash are its repeats
   uint8_t  echo;          // ECHO_*
   uint8_t  echo_queued;   // channel packets of ours queued and not transmitted yet
   bool     echo_mixed;    // ... and not all of them the latest message: a transmission can't be told apart
+  uint8_t  echo_kinds;    // SENT_*: who sent the latest one
   uint8_t  echo_hash[ECHO_HASH_LEN], echo_conv[CONV_ID_LEN];
   uint32_t echo_ts, echo_text_hash;
 };
 
 uint32_t msgTextHash(const Msg& m);
-Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash);   // newest outgoing record, or NULL
-void expectAck(SentState& st, const Msg& m);     // a DM attempt went out: m.ack is the ACK it expects
-bool ackRecv(SentState& st, uint32_t ack);       // true = one we expected: its message is ACKed (if still logged)
+Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash);   // newest record of ours, or NULL
+uint32_t ackLifetime(uint32_t timeout);   // how long an attempt's entry is kept: timeout = its est_timeout (ms)
+// A DM attempt went out at ms: m.ack is the ACK it expects, timeout how long it waits for it (est_timeout)
+void expectAck(SentState& st, const Msg& m, uint32_t ms, uint32_t timeout);
+bool ackRecv(SentState& st, uint32_t ack, uint32_t ms);   // true = one waited for: its message is ACKed (if logged
+                                                          // and not ambiguous)
+void ackExpire(SentState& st, uint32_t ms);   // frees expired entries (ChatClient::loop, every pass)
 void echoArm(SentState& st, const Msg* m);       // a channel message was just queued to send (NULL: one not logged)
 void echoTx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]);   // a channel packet of ours was transmitted
 void echoRx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]);   // a channel packet was received
@@ -71,6 +123,7 @@ struct AppSend {             // a text message the engine accepted from the app
   uint8_t  key[APP_KEY_LEN]; // DM: the recipient's public key prefix
   uint32_t sender_ts;        // the app's timestamp (it goes on air)
   uint32_t ack;              // DM: the ACK the engine expects
+  uint32_t timeout;          // DM: how long the engine reckons the attempt waits for it (est_timeout, ms)
   const uint8_t* text;       // in the command, which is not NUL-terminated; valid until the next command is read
   size_t   text_len;         // DM: up to the first NUL, as much as the engine sends
 };
@@ -117,4 +170,6 @@ public:
 // Logs an accepted app send: a new record, or the same message again (same conversation, sender timestamp and text:
 // an app retry) updated in place, never losing an ACK. chan_conv: a channel message's conversation (convOfChannel);
 // DMs take theirs from the key. node_name: ours, which the engine puts in front of channel text. NULL = not logged.
-Msg* logAppSend(SentState& st, const AppSend& s, const uint8_t chan_conv[], const char* node_name, uint32_t now);
+// now: our clock, for the record; ms: millis(), for the ACK it expects.
+Msg* logAppSend(SentState& st, const AppSend& s, const uint8_t chan_conv[], const char* node_name, uint32_t now,
+                uint32_t ms);
