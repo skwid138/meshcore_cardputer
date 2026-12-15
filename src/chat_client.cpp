@@ -174,7 +174,7 @@ void ChatClient::logStatus() {
                 (unsigned)radio_driver.getPacketsRecv(), (unsigned)radio_driver.getPacketsSent(),
                 (unsigned)radio_driver.getPacketsRecvErrors(), radio_driver.getCurrentRSSI(),
                 radio_driver.getNoiseFloor(), (unsigned)ESP.getFreeHeap(), (unsigned)save.completed,
-                (unsigned)save.attempts, save.unsaved ? 1 : 0, msgsOnlyInTmp() ? " only-in-tmp" : "");
+                (unsigned)save.attempts, save.unsaved ? 1 : 0, msgsFileFlags());
 }
 
 void ChatClient::loop() {

@@ -1,4 +1,6 @@
 #include <SPIFFS.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include "file_swap.h"
 #include "lazy_save.h"
 #include "store.h"
@@ -10,7 +12,6 @@ uint32_t msg_added = 0;
 static Msg msgs[MSG_LOG_SIZE];   // oldest first
 static int msg_count = 0;
 static LazySave msgs_save;      // when the log is saved (lazy_save.h)
-static bool msgs_in_tmp = false;   // the log on flash is only in /msgs.tmp, its rename failing (loadFrom)
 
 static bool readFile(const char* path, void* dest, size_t len) {
   File f = SPIFFS.open(path, "r");
@@ -30,25 +31,37 @@ static bool spiffsWrite(const char* path, const void* src, size_t len) {
   return ok;
 }
 
+// A missing file and a failed query must not look alike (file_swap.h): Arduino's File can't tell them apart (when
+// stat() fails, for any reason, SPIFFS.open(path, "r") opens a directory), so this asks stat() itself. ESP-IDF's
+// SPIFFS sets ENOENT only when its lookup finds no such name; a flash read error is EIO.
 static long spiffsSize(const char* path) {
+  char full[40];
+  snprintf(full, sizeof(full), "/spiffs%s", path);   // SPIFFS.begin()'s base path (main.cpp)
+  struct stat st;
+  if (stat(full, &st) == 0) return (long)st.st_size;
+  return errno == ENOENT ? FILE_ABSENT : FILE_UNKNOWN;
+}
+
+static long spiffsRead(const char* path, void* dst, size_t len) {
   File f = SPIFFS.open(path, "r");
-  long size = f && !f.isDirectory() ? (long)f.size() : -1;   // on SPIFFS a missing path opens as a directory
+  long n = f && !f.isDirectory() ? (long)f.read((uint8_t*)dst, len) : -1;   // short at an error, as at the end
   f.close();
-  return size;
+  return n;
 }
 
 static bool spiffsRemove(const char* path) { return SPIFFS.remove(path); }
 static bool spiffsRename(const char* from, const char* to) { return SPIFFS.rename(from, to); }
-static const FileOps SPIFFS_FILES = { spiffsWrite, spiffsSize, spiffsRemove, spiffsRename };
+static const FileOps SPIFFS_FILES = { spiffsWrite, spiffsSize, spiffsRemove, spiffsRename, spiffsRead };
 
-static bool writeFile(const char* path, const void* src, size_t len) { return swapSave(SPIFFS_FILES, path, src, len); }
+static bool writeFile(SwapFile& f, const void* src, size_t len) { return swapSave(SPIFFS_FILES, f, src, len); }
 
-// At boot: the file to read and its size (file_swap.h swapLoad). That is path, or its temp file while it is the only
-// copy because its rename keeps failing: read from there, never written over; saves of path fail until a rename works.
-static long loadFrom(const char* path, char* name, size_t size) {
-  long n = swapLoad(SPIFFS_FILES, path, name, size);
-  if (strcmp(name, path) != 0) Serial.printf("%s: only in %s (rename failed): read there, saves wait\n", path, name);
-  return n;
+// At boot: finish a save that stopped part-way, read the file into dest (at most cap bytes) and check that it was all
+// there and read (file_swap.h swapLoad); say so on serial when it wasn't. Returns the bytes read.
+static long loadFile(SwapFile& f, void* dest, size_t cap) {
+  long got = swapLoad(SPIFFS_FILES, f, dest, cap);
+  char line[200];
+  if (swapNote(f, got, line, sizeof(line))) Serial.println(line);
+  return got;
 }
 
 // ---- prefs ----
@@ -70,19 +83,18 @@ void prefsDefaults() {
   prefs.overwrite = 1;
 }
 
+// A whole /prefs is a v1 file (it ends at reserved) or longer, up to this firmware's (store.h Prefs).
+static SwapFile prefs_file = { "/prefs", 1, offsetof(Prefs, auto_add), sizeof(Prefs), false, false, HOLD_NONE,
+                                FILE_ABSENT };
+
 void prefsLoad() {
   prefsDefaults();
-  char from[32];
-  loadFrom("/prefs", from, sizeof(from));
-  File f = SPIFFS.open(from, "r");
-  if (!f) return;
-  f.read((uint8_t*)&prefs, sizeof(prefs));   // a shorter (older) file leaves the newer fields at their defaults
-  f.close();
+  loadFile(prefs_file, &prefs, sizeof(prefs));   // a shorter (older) file leaves the newer fields at their defaults
   if (prefs.version != PREFS_VERSION) prefsDefaults();
 }
 
 void prefsSave() {
-  if (!writeFile("/prefs", &prefs, sizeof(prefs))) Serial.println("prefs save failed");
+  if (!writeFile(prefs_file, &prefs, sizeof(prefs))) Serial.println("prefs save failed");
 }
 
 // ---- quick replies ----
@@ -98,10 +110,10 @@ int quickCount() {
   return n;
 }
 
+static SwapFile quick_file = { "/quick", sizeof(quick), 1, 1, false, false, HOLD_NONE, FILE_ABSENT };
+
 void quickLoad() {
-  char from[32];
-  loadFrom("/quick", from, sizeof(from));
-  if (readFile(from, quick, sizeof(quick))) {
+  if (loadFile(quick_file, quick, sizeof(quick)) == (long)sizeof(quick)) {
     for (int i = 0; i < QUICK_COUNT; i++) quick[i][QUICK_LEN - 1] = 0;
     return;
   }
@@ -117,7 +129,7 @@ void quickSave() {
     n++;
   }
   for (int i = n; i < QUICK_COUNT; i++) memset(quick[i], 0, QUICK_LEN);
-  if (!writeFile("/quick", quick, sizeof(quick))) Serial.println("quick save failed");
+  if (!writeFile(quick_file, quick, sizeof(quick))) Serial.println("quick save failed");
 }
 
 // ---- contacts ----
@@ -204,25 +216,18 @@ void msgsDeleteConv(const uint8_t conv[]) {
   msgsChanged();
 }
 
+static SwapFile msgs_file = { "/msgs", sizeof(Msg), 0, MSG_LOG_SIZE, false, false, HOLD_NONE, FILE_ABSENT };
+
 void msgsLoad() {
-  char from[32];
-  long size = loadFrom("/msgs", from, sizeof(from));
-  msgs_in_tmp = strcmp(from, "/msgs") != 0;
-  if (msgs_in_tmp && !wholeRecords(size, sizeof(Msg), MSG_LOG_SIZE)) {   // torn, or not ours
-    Serial.printf("msgs: %ld bytes, not a whole log: its whole records are read\n", size);   // as once renamed in
-  }
-  File f = SPIFFS.open(from, "r");
-  if (!f) return;
-  while (msg_count < MSG_LOG_SIZE && f.read((uint8_t*)&msgs[msg_count], sizeof(Msg)) == sizeof(Msg)) {
+  long n = loadFile(msgs_file, msgs, sizeof(msgs)) / (long)sizeof(Msg);   // its whole records
+  while (msg_count < n) {
     Msg& m = msgs[msg_count++];
     if (m.status == ST_SENDING) m.status = ST_FAILED;   // retries don't survive a reboot
   }
-  f.close();
 }
 
 static void msgsSave() {
-  bool ok = writeFile("/msgs", msgs, msg_count * sizeof(Msg));
-  if (ok) msgs_in_tmp = false;              // the save finished the swap first
+  bool ok = writeFile(msgs_file, msgs, msg_count * sizeof(Msg));
   lazyAttempted(msgs_save, millis(), ok);   // unsaved until a save completes
   if (!ok) {
     Serial.printf("msgs save failed (%u of %u attempts), next try in %u s\n", (unsigned)msgs_save.failed,
@@ -237,7 +242,7 @@ void storeLoop() {
 }
 
 const LazySave& msgsSaveState() { return msgs_save; }
-bool msgsOnlyInTmp() { return msgs_in_tmp; }
+const char* msgsFileFlags() { return swapFlags(msgs_file); }
 
 void storeFlush() {
   if (msgs_save.unsaved) msgsSave();   // at once, even while a failed save waits for its retry

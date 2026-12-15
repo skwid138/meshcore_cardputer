@@ -83,6 +83,6 @@ void msgsLoad();
 void storeLoop();           // performs lazy saves
 void storeFlush();          // saves anything pending now (before power off)
 const LazySave& msgsSaveState();   // the log's save counts (the serial health line)
-bool msgsOnlyInTmp();       // the log on flash is only in /msgs.tmp, read from there at boot: saves fail until its
-                            // rename works (file_swap.h swapLoad)
+const char* msgsFileFlags();   // what the boot found that no save has cleared yet, for the health line: "" when the
+                               // log came whole from /msgs (file_swap.h swapFlags)
 void storeWipe();           // factory reset
