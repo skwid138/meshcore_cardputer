@@ -21,7 +21,7 @@ static int failures = 0;
     }                                                              \
   } while (0)
 
-// ---- the log (store.cpp's msgAdd evicts the busiest conversation's oldest; here simply the oldest)
+// ---- the log, as store.cpp keeps it: appended, and when full the oldest record of the busiest conversation goes
 
 static Msg msgs[MSG_LOG_SIZE];
 static int msg_count;
@@ -36,7 +36,18 @@ static void msgRemove(int i) {
   msg_count--;
 }
 Msg* msgAdd() {
-  if (msg_count == MSG_LOG_SIZE) msgRemove(0);
+  if (msg_count == MSG_LOG_SIZE) {   // store.cpp's msgAdd
+    int victim = 0, most = 0;
+    for (int i = 0; i < msg_count; i++) {
+      int n = 0;
+      for (int j = i; j < msg_count; j++) n += memcmp(msgs[j].conv, msgs[i].conv, CONV_ID_LEN) == 0;
+      if (n > most) {
+        most = n;
+        victim = i;
+      }
+    }
+    msgRemove(victim);
+  }
   Msg* m = &msgs[msg_count++];
   memset(m, 0, sizeof(*m));
   msg_seq++;
@@ -663,6 +674,43 @@ static void testLoadedRecordNotAcked() {
   }
 }
 
+// The log keeps that order while it is full: store.cpp pushes a conversation's oldest record out first, so the
+// loaded records of the message go before this session's, and no ACK reaches one of them on the way.
+static void testLoadedPushedOutFirst() {
+  const uint32_t T = 1772323200u + 40;
+  resetLog();
+  SentState st = {};
+  loaded(0, OUT_DEVICE, ST_FAILED, T, "OK");
+  loaded(0, OUT_APP, ST_SENT, T, "OK");
+  for (int k = 0; k < 3; k++) loaded(0, UNKNOWN_OUT[k], ST_FAILED, T, "OK");
+  Msg sent = *keyboardDM(st, 0, T, "OK");   // a copy: the record moves as older ones go (deadline 5000 tells it)
+  bool gone = false;
+  for (int i = 0; i < MSG_LOG_SIZE + 8; i++) {   // the contact's replies fill the log: its conversation is the busiest
+    Msg* r = msgAdd();
+    contactConv(r->conv, 0);
+    r->ts = r->sender_ts = T + 100 + i;
+    snprintf(r->text, sizeof(r->text), "reply %d", i);
+    expectAck(st, sent, clock_ms, timeout_ms);   // its attempt again: waited for
+    CHECK(ackRecv(st, sent.ack, clock_ms));
+    int older = 0, session = 0;
+    for (int j = 0; j < msg_count; j++) {
+      Msg& m = msgs[j];
+      if (!m.out) continue;
+      if (m.deadline == 5000) {
+        session++;
+        CHECK(m.status == ST_ACKED);
+        m.status = ST_SENDING;
+      } else {
+        older++;
+        CHECK(m.status == (m.out == OUT_APP ? ST_SENT : ST_FAILED));
+      }
+    }
+    CHECK(session == 1 || older == 0);   // the loaded ones go first
+    gone |= session == 0;
+  }
+  CHECK(gone);
+}
+
 // An ACK value stays remembered after its ACK came, until the entry's lifetime ends: another message that expects
 // the same value (the same text to another contact in the same second) is then ambiguous, so a later copy of the
 // first ACK can't mark it. Before, the entry was freed, and a copy marked the other DM delivered and stopped its
@@ -956,15 +1004,15 @@ static void testEchoes() {
   for (int i = 0; i < 120; i++) echoRx(st, h1);
   CHECK(msgs[4].attempt == 99);
   // the same message twice before it is transmitted: one packet, still counted, on one record
-  keyboardChan(st, 1, 1800000003, "twice");
-  keyboardChan(st, 1, 1800000003, "twice");
+  keyboardChan(st, 2, 1800000003, "twice");
+  keyboardChan(st, 2, 1800000003, "twice");
   CHECK(st.echo == ECHO_WAIT_TX);
   echoTx(st, h2);
   echoRx(st, h2);
   CHECK(msgs[5].attempt == 0 && msgs[6].attempt == 1);
-  msgRemove(6);   // pushed out of the log: its repeats go to the identical older record
+  msgRemove(5);   // the older one pushed out (its conversation's oldest goes first): repeats still count on the newer
   echoRx(st, h2);
-  CHECK(msgs[5].attempt == 1);
+  CHECK(msgs[5].attempt == 2);
   msgRemove(5);
   echoRx(st, h2);   // and with neither left, nowhere
   for (int i = 0; i < msg_count; i++) CHECK(msgs[i].attempt == (i == 0 ? 1 : i == 1 ? 3 : i == 4 ? 99 : 0));
@@ -1833,14 +1881,15 @@ static void testAppEvicted() {
   World* w = new World();
   w->dm(APP_TXT_PLAIN, 0, 1800000000, 0, "old one");
   uint32_t ack = w->lastAck();
-  for (int i = 0; i < MSG_LOG_SIZE; i++) {   // the log fills up and it is pushed out (this stand-in drops the oldest)
-    char t[16];
-    snprintf(t, sizeof(t), "chatter %d", i);
-    w->chan(APP_TXT_PLAIN, 0, 1800000100 + i, t);
+  for (int i = 0; i < MSG_LOG_SIZE; i++) {   // replies fill the log, its conversation the busiest: it is pushed out
+    Msg* r = msgAdd();
+    contactConv(r->conv, 0);
+    r->ts = r->sender_ts = 1800000100 + i;
+    snprintf(r->text, sizeof(r->text), "reply %d", i);
   }
-  CHECK(msg_count == MSG_LOG_SIZE && msgs[0].conv[0] == CONV_CHANNEL);
+  CHECK(msg_count == MSG_LOG_SIZE && countOut(OUT_APP) == 0);
   CHECK(ackRecv(w->st, ack, clock_ms));   // expected, but its message is gone: nothing is marked
-  for (int i = 0; i < msg_count; i++) CHECK(msgs[i].status == ST_SENT);
+  for (int i = 0; i < msg_count; i++) CHECK(msgs[i].status == ST_RECV);
   w->dm(APP_TXT_PLAIN, 1, 1800000000, 0, "old one");   // a retry of it comes back as a new record
   CHECK(msgs[msg_count - 1].out == OUT_APP && strcmp(msgs[msg_count - 1].text, "old one") == 0);
   CHECK(msgs[msg_count - 1].attempt == 1 && msgs[msg_count - 1].ack == w->lastAck());
@@ -2021,14 +2070,14 @@ static void testAppEchoes() {
   echoTx(w->st, h2);
   for (int i = 0; i < 120; i++) echoRx(w->st, h2);
   CHECK(msgs[4].attempt == 99);
-  // the same message twice before its transmission: the same packet, still counted
-  w->chan(APP_TXT_PLAIN, 0, 1800000003, "twice");
-  w->chan(APP_TXT_PLAIN, 0, 1800000003, "twice");
+  // the same message twice before its transmission (on another channel): the same packet, still counted
+  w->chan(APP_TXT_PLAIN, 1, 1800000003, "twice");
+  w->chan(APP_TXT_PLAIN, 1, 1800000003, "twice");
   CHECK(w->st.echo == ECHO_WAIT_TX);
   echoTx(w->st, h1);
   echoRx(w->st, h1);
   CHECK(msgs[5].attempt == 1 && msg_count == 6);
-  // its record pushed out of the log: repeats are dropped, nothing else counts them
+  // its record gone (its conversation's only one, deleted or pushed out): repeats are dropped, nothing else counts them
   msgRemove(5);
   echoRx(w->st, h1);
   for (int i = 0; i < msg_count; i++) CHECK(msgs[i].attempt == (i == 1 ? 3 : i == 4 ? 99 : 0));
@@ -2174,6 +2223,7 @@ int main() {
   testFullTableLeastTimeLeft();
   testEvictedRecord();
   testLoadedRecordNotAcked();
+  testLoadedPushedOutFirst();
   testHeardAckRemembered();
   testAmbiguousAckRemembered();
   testRememberedMakeRoomFirst();
