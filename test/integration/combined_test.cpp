@@ -1093,6 +1093,24 @@ static void testRenamedInLogChecked() {
   CHECK(strcmp(storeNotSaving(), "") == 0);
 }
 
+// C-N3 (pin, not a requirement): #11 7a24b4e's power-off line goes by the log's save state only, while #9 6755551 also
+// tracks failed /prefs and /quick saves (storeNotSaving). A settings save that failed leaves "!" on the status bar,
+// and the power off still says "nothing unsaved". The screen's "Messages not saved" is about the log only (truthful).
+static void testPowerOffLineIgnoresFailedPrefs() {
+  freshAll();
+  fake_millis = 1000;
+  typedDM(0, 1800010200, "saved before power off");
+  runFor(5100);
+  CHECK(!msgsSaveState().unsaved && msgsSaveState().completed == 1);
+  fakefs.write_keep = 10;
+  prefsSave();   // e.g. the brightness changed; the flash is full
+  CHECK(strcmp(storeNotSaving(), "prefs") == 0 && strcmp(Serial.last, "prefs save failed") == 0);
+  fakefs.clearFaults();
+  powerOffScreen();
+  CHECK(off_saved && screen_not_saved == 0 && msgsSaveState().attempts == 1);
+  CHECK(strcmp(Serial.last, "power off: nothing unsaved") == 0);   // the pinned wording
+}
+
 // ---- ACK update: an ACK marks exactly the record that registered it
 
 // Records of the same message (conversation, sender timestamp, text) loaded from flash: typed failed, the app's, and
@@ -1179,6 +1197,7 @@ int main() {
   testAckMarksOnlyTheRegisteringRecord();
   testLostLogSavedWithItsCheckedRecords();
   testRenamedInLogChecked();
+  testPowerOffLineIgnoresFailedPrefs();
   if (red_failures) printf("  %d RED check(s) failed: documented defects (see the RED comments)\n", red_failures);
   if (failures) {
     printf("  %d check(s) failed\n", failures);
