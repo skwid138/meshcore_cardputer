@@ -848,6 +848,24 @@ static void testAmbiguousMakeRoomLast() {
     Msg* g = keyboardDM(s2, 3, 1800000070, "same to both");   // the same text to a third contact in that second
     CHECK(ackRecv(s2, g->ack, clock_ms) && g->status == ST_SENDING && a->status == ST_SENDING);
   }
+  // the pair's other entry in the table's last slot still counts: the entry with less time left goes, not the one
+  // in the last slot
+  resetLog();
+  SentState s5 = {};
+  Msg* first = keyboardDM(s5, 0, 1800000070, "same to both");
+  for (int i = 0; i < MAX_SENT_ACKS - 2; i++) {
+    idle(1000);
+    char t[16];
+    snprintf(t, sizeof(t), "wait %d", i);
+    keyboardDM(s5, 2, 1800000100 + i, t);
+  }
+  idle(1000);
+  keyboardDM(s5, 1, 1800000070, "same to both");   // its lifetime ends 15 s after the first one's
+  CHECK(s5.acks[0].ack == first->ack && s5.acks[MAX_SENT_ACKS - 1].ack == first->ack);
+  keyboardDM(s5, 3, 1800000200, "needs room");
+  idle(ACK_LIFETIME_MS - (MAX_SENT_ACKS - 1) * 1000);   // the first one's lifetime has ended
+  Msg* g5 = keyboardDM(s5, 4, 1800000070, "same to both");
+  CHECK(ackRecv(s5, g5->ack, clock_ms) && g5->status == ST_SENDING && first->status == ST_SENDING);
   // a heard entry with less time left than the pair: one of the pair goes, the heard value stays remembered
   resetLog();
   SentState s3 = {};
