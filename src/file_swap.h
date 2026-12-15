@@ -19,16 +19,24 @@
 //
 // SPIFFS's rename is not atomic: it writes the new name's header, then deletes the old one, so a power cut in between
 // leaves "<path>" and "<path>.tmp" as two names of one file, and removing (or truncating) either deletes the data both
-// name. So the boot never removes the temp file while path is there (it reads path); the next save removes it only
-// once the file is in RAM, and writes it again from there. The cost: while that save runs, the file is only in RAM.
-// A file whose name is listed but whose data are gone (READ_GONE: its other name was removed, or a save writing it
-// again was cut) is not uncertain but lost: the boot keeps the whole records read before the gap (and the name with
-// them, until a save replaces it), and saves go on.
+// name. So the boot never removes the temp file while path is there (it reads path), and when it read path whole it
+// asks for a save at once (resave): left alone, SPIFFS's garbage collection, run by other files' writes, moves the
+// pages the two names share and rewrites one name's index only, and the other then reads as missing. That save removes
+// the temp file once the file is in RAM, and writes it again from there; while it runs, the file is only in RAM.
+//
+// A name listed whose data read as missing (READ_GONE: ESP-IDF's ENOENT for a deleted page) is uncertain too, not
+// lost: the garbage collection moves a live page and deletes the original before it rewrites the file's index, so a
+// power cut in between reads the same way with the data whole on flash, and a later collection can relink them. So it
+// is kept and held, like a read error. Only a temp file that is a whole save, not empty, is read instead (path is then
+// removed and it is renamed in, after it is in RAM): a save writes one from RAM that held path, after path, and one cut
+// while it wrote its temp file leaves less (SPIFFS updates a file's size at the end of each write that reaches it, and
+// Arduino's stdio buffer is 4096 bytes: 0 or a multiple of 4096, never a whole save of the log; 0 for the smaller
+// files, which fit one buffer).
 //
 // Limits: a size says nothing about what a file holds, so a temp file cut exactly at a record boundary passes as a
-// whole save (records are for the reader to check); the file system's "no such file" is trusted; a second power cut
-// while a save writes a two-names file again (above) loses what only RAM held; and once SPIFFS has reused the pages of
-// lost data, reading them is an error like any other (READ_FAILED), which holds the saves.
+// whole save (records are for the reader to check); the file system's "no such file" is trusted; and a second power
+// cut while a save writes a two-names file again (above) leaves less than the file on flash, read as missing, and
+// held: the saves stop until a decision to replace it (none is automatic).
 
 #include <stddef.h>
 #include <stdint.h>
@@ -51,7 +59,7 @@ struct FileOps {
 // Why no save may write the file this session (swapLoad): the flash holds, or may hold, more than was read.
 enum { HOLD_NONE, HOLD_UNKNOWN, HOLD_READ, HOLD_EXTRA };
 
-// Which name the boot found listed with its data gone (what it did about it: see swapLoad).
+// Which name the boot found listed with its data read as missing (READ_GONE; what it did about it: see swapLoad).
 enum { GONE_NONE, GONE_PATH, GONE_TMP };
 
 // A file saved this way: its name and what a whole save of it is, then what the boot found, which its saves go by.
@@ -63,23 +71,27 @@ struct SwapFile {
   bool     part;        // what was read isn't a whole save (a size no save writes): its whole records, unchecked
   uint8_t  hold;        // HOLD_*: saves fail without writing; the next boot reads the file again
   long     size;        // of the file read (FILE_ABSENT: nothing saved yet; FILE_UNKNOWN: couldn't tell)
-  uint8_t  gone;        // GONE_*: a name listed with its data gone; its whole records before the gap are all there is
+  uint8_t  gone;        // GONE_*: a name listed with its data read as missing from some point (kept, held, unless a
+                        // whole temp file was read instead)
   bool     renamed;     // the boot finished a save that stopped before its rename
+  bool     resave;      // the boot left the file so that a save should follow at once (store.cpp): a temp file beside
+                        // path read whole (maybe path's other name), or a whole temp file read instead of path (path
+                        // read as missing and removed, or gone and the temp file's rename failed)
 };
 
 // At boot, before anything is saved: finish a swap that stopped part-way and read the file into dst (at most cap
 // bytes; returns how many). The file read is path, or "<path>.tmp" while that is the only copy and its rename fails,
 // or while it isn't a whole save: then it is never renamed in at boot, and a save renames it in, and at once replaces
 // it, only when it was read to its end (the log in RAM then holds what it held). A temp file beside path is left
-// alone (the next save removes it). Sets f's boot state, and the holds:
-//   HOLD_UNKNOWN  a size query failed where it decides what to read: nothing read (or, path lost, its records)
-//   HOLD_READ     the read stopped before the end of the file with an error: what was read is in dst; or path is
-//                 lost and can't be removed to rename a whole temp file in
+// alone (the save that follows removes it: resave when path was read whole). Sets f's boot state, and the holds:
+//   HOLD_UNKNOWN  a size query failed where it decides what to read: nothing read (or, path read as missing, what
+//                 was read of it)
+//   HOLD_READ     the read stopped before the end of the file with an error, or its data read as missing (gone):
+//                 what was read is in dst (whole records, when gone)
 //   HOLD_EXTRA    the only copy is bigger than cap: its first cap bytes are in dst
-// A name whose data are gone (READ_GONE: gone) is read to where they stop, its whole records returned and the name kept
-// for a save to replace; with none, it is removed. path lost beside a temp file that is a whole save, or beside any
-// temp file when none of path was read: path is removed and the temp file read (written after the loss, from RAM that
-// held path).
+// path read as missing beside a temp file that is a whole save, not empty: the temp file is read in place, then path
+// removed and the temp file renamed in (resave); if it can't be read whole or path can't be removed, as for any other
+// temp file beside it, or none: path's whole records read, held, nothing changed on flash.
 // path itself bigger than cap is read up to cap, as before (the last save of whatever wrote it); part says so.
 long swapLoad(const FileOps& fs, SwapFile& f, void* dst, size_t cap);
 
@@ -96,7 +108,7 @@ bool swapRecover(const FileOps& fs, SwapFile& f);
 bool swapWhole(const SwapFile& f, long size);
 
 // The health line's words for what the boot found and no save has cleared: "", or any of " only-in-tmp", " partial",
-// " lost", " held", in that order.
+// " gone", " held", in that order.
 const char* swapFlags(const SwapFile& f);
 
 // The boot line for f after swapLoad() read got bytes: what the flash didn't hold as one whole, readable file, what
