@@ -81,11 +81,11 @@ static void channelConv(uint8_t conv[], int c) {   // convOfChannel: CONV_CHANNE
 
 // ---- messages typed here (ChatClient's own sends)
 
-static int liveEntries(const SentState& st) {   // entries an ACK can still match: production's expiry, on a copy
+static int liveEntries(const SentState& st) {   // entries still waited for (not heard): production's expiry, on a copy
   SentState c = st;
   ackExpire(c, clock_ms);
   int n = 0;
-  for (int i = 0; i < MAX_SENT_ACKS; i++) n += c.acks[i].ack != 0;
+  for (int i = 0; i < MAX_SENT_ACKS; i++) n += c.acks[i].ack != 0 && !c.acks[i].heard;
   return n;
 }
 
@@ -133,7 +133,7 @@ static void testKeyboardAcks() {
   uint32_t seq = msg_seq;
   CHECK(ackRecv(st, a0, clock_ms));   // the first attempt's ACK, after the retry
   CHECK(msgs[0].status == ST_ACKED && saves_requested > saves && msg_seq > seq);   // saved and redrawn
-  CHECK(!ackRecv(st, a0, clock_ms));   // the same ACK again: already used
+  CHECK(!ackRecv(st, a0, clock_ms));   // the same ACK again: already heard
   seq = msg_seq;
   CHECK(ackRecv(st, msgs[0].ack, clock_ms) && msgs[0].status == ST_ACKED && msg_seq == seq);   // the retry's: no change
   Msg* f = keyboardDM(st, 1, 1800000005, "gave up");
@@ -333,7 +333,8 @@ static void testRepeatedAttemptRenews() {
   CHECK(ackRecv(st, a0, clock_ms) && m->status == ST_ACKED);
 }
 
-// Free and expired entries are taken before a live one is overwritten, and when all are live the oldest goes.
+// Free and expired entries are taken before a live one is overwritten, then heard ones, and when all are waited for
+// the oldest goes.
 static void testExpiredEntriesReusedFirst() {
   resetLog();
   SentState st = {};
@@ -352,7 +353,7 @@ static void testExpiredEntriesReusedFirst() {
   }
   for (int i = MAX_SENT_ACKS / 2; i < MAX_SENT_ACKS; i++) CHECK(ackRecv(st, old[i]->ack, clock_ms));   // all kept
   CHECK(liveEntries(st) == MAX_SENT_ACKS / 2);
-  Msg* x = keyboardDM(st, 3, 1800002000, "fills up");   // a free entry again (the old ones were used)
+  Msg* x = keyboardDM(st, 3, 1800002000, "fills up");   // a heard one makes room (the old ones were used)
   CHECK(liveEntries(st) == MAX_SENT_ACKS / 2 + 1 && ackRecv(st, x->ack, clock_ms));
 }
 
@@ -407,7 +408,7 @@ static void testLongIdleKeepsNewEntries() {
       snprintf(text, sizeof(text), "old %d", i);
       old[i] = keyboardDM(st, 1, 1800000000 + i, text);
     }
-    CHECK(ackRecv(st, old[0]->ack, clock_ms));   // one delivered: its entry is free
+    CHECK(ackRecv(st, old[0]->ack, clock_ms));   // one delivered: its entry is heard
     idle(0x80000000ull + ackLifetime(t) + 5000);  // the other 15 expired 24.9 days ago
     timeout_ms = FAST_TIMEOUT_MS;
     Msg* a = keyboardDM(st, 2, 1900000000, "to one contact");
@@ -452,7 +453,7 @@ static void testFullTableOverwritesOldestAnywhere() {
     m[i] = keyboardDM(st, 1, 1800000000 + i, t);
     idle(1000);
   }
-  CHECK(ackRecv(st, m[0]->ack, clock_ms));   // the first entry is free
+  CHECK(ackRecv(st, m[0]->ack, clock_ms));   // the first entry is heard: it makes room first
   Msg* n = keyboardDM(st, 2, 1800000100, "newest");   // takes it
   idle(1000);
   Msg* o = keyboardDM(st, 3, 1800000101, "one more");   // full: overwrites m[1]'s, now the oldest
@@ -602,7 +603,7 @@ static void testEvictedRecord() {
   CHECK(msg_count == 1 && msgs[0].status == ST_SENDING);
 }
 
-// ---- records loaded from flash
+// ---- records loaded from flash, remembered ACK values
 
 // A record from an earlier session as msgsLoad() leaves it: never ST_SENDING (store.cpp makes that ST_FAILED). The
 // log is loaded before anything is sent, so it is older than every record of this session (store.cpp appends, and
@@ -659,6 +660,180 @@ static void testLoadedRecordNotAcked() {
     CHECK(failed->status == ST_FAILED && app->status == app_status);
     for (int k = 0; k < 3; k++) CHECK(odd[k]->status == odd_status);
     CHECK(findSent(now->conv, T, msgTextHash(*now)) == (twin ? twin : now));
+  }
+}
+
+// An ACK value stays remembered after its ACK came, until the entry's lifetime ends: another message that expects
+// the same value (the same text to another contact in the same second) is then ambiguous, so a later copy of the
+// first ACK can't mark it. Before, the entry was freed, and a copy marked the other DM delivered and stopped its
+// retries.
+static void testHeardAckRemembered() {
+  resetLog();
+  SentState st = {};
+  Msg* a = keyboardDM(st, 0, 1800000070, "same to both");
+  CHECK(ackRecv(st, a->ack, clock_ms) && a->status == ST_ACKED);
+  CHECK(!ackRecv(st, a->ack, clock_ms));   // a copy: already heard, changes nothing
+  idle(1000);
+  Msg* b = keyboardDM(st, 1, 1800000070, "same to both");
+  CHECK(b->ack == a->ack);
+  CHECK(ackRecv(st, b->ack, clock_ms));   // a's copy or b's own: whose can't be told
+  CHECK(b->status == ST_SENDING && a->status == ST_ACKED);   // b is retried, as unanswered
+  CHECK(!ackRecv(st, b->ack, clock_ms) && b->status == ST_SENDING);
+  retry(st, b);   // its next attempt expects its own value
+  CHECK(ackRecv(st, b->ack, clock_ms) && b->status == ST_ACKED);
+}
+
+// After an ambiguous ACK both entries are remembered to their end: a third message expecting the value is ambiguous
+// too (before, the entries were dropped and the third took the next copy).
+static void testAmbiguousAckRemembered() {
+  resetLog();
+  SentState st = {};
+  Msg* e = keyboardDM(st, 0, 1800000070, "same to all");
+  Msg* f = keyboardDM(st, 1, 1800000070, "same to all");
+  CHECK(ackRecv(st, e->ack, clock_ms));
+  CHECK(!ackRecv(st, e->ack, clock_ms));   // a copy changes nothing
+  Msg* g = keyboardDM(st, 2, 1800000070, "same to all");
+  CHECK(ackRecv(st, g->ack, clock_ms));
+  CHECK(e->status == ST_SENDING && f->status == ST_SENDING && g->status == ST_SENDING);
+  CHECK(!ackRecv(st, g->ack, clock_ms));
+}
+
+// Remembered entries make room before any still waited for: the table keeps as many waiting entries as when an
+// ACK freed its entry. So when it is full, a remembered value is the first thing forgotten (a bound: such a copy
+// is then taken for a later message with the same value, as one heard after the lifetime).
+static void testRememberedMakeRoomFirst() {
+  resetLog();
+  SentState st = {};
+  Msg* m[MAX_SENT_ACKS];
+  for (int i = 0; i < MAX_SENT_ACKS; i++) {
+    char t[16];
+    snprintf(t, sizeof(t), "msg %d", i);
+    m[i] = keyboardDM(st, 1, 1800000000 + i, t);
+    idle(1000);
+  }
+  for (int i = MAX_SENT_ACKS / 2; i < MAX_SENT_ACKS; i++) CHECK(ackRecv(st, m[i]->ack, clock_ms));   // the newer half
+  CHECK(liveEntries(st) == MAX_SENT_ACKS / 2);
+  Msg* n[MAX_SENT_ACKS / 2];
+  for (int i = 0; i < MAX_SENT_ACKS / 2; i++) {
+    char t[16];
+    snprintf(t, sizeof(t), "new %d", i);
+    n[i] = keyboardDM(st, 2, 1800000100 + i, t);   // each takes a remembered one, oldest first
+  }
+  for (int i = 0; i < MAX_SENT_ACKS / 2; i++) CHECK(ackRecv(st, m[i]->ack, clock_ms) && m[i]->status == ST_ACKED);
+  for (int i = 0; i < MAX_SENT_ACKS / 2; i++) CHECK(ackRecv(st, n[i]->ack, clock_ms));
+  // one remembered entry and fifteen waiting: a new one takes the remembered one, though it has more time left
+  resetLog();
+  SentState s2 = {};
+  Msg* first = keyboardDM(s2, 0, 1800000200, "first");
+  for (int i = 0; i < MAX_SENT_ACKS - 1; i++) {
+    idle(1000);
+    char t[16];
+    snprintf(t, sizeof(t), "wait %d", i);
+    m[i] = keyboardDM(s2, 1, 1800000300 + i, t);
+  }
+  Msg* last = &msgs[msg_count - 1];
+  CHECK(ackRecv(s2, last->ack, clock_ms));   // the newest heard
+  Msg* x = keyboardDM(s2, 2, 1800000400, "needs room");
+  CHECK(ackRecv(s2, first->ack, clock_ms) && first->status == ST_ACKED);   // the oldest waiting one was kept
+  CHECK(ackRecv(s2, x->ack, clock_ms));
+  CHECK(!ackRecv(s2, last->ack, clock_ms));
+  // so the remembered value is gone: the same text to another contact in that second is not ambiguous (the bound)
+  Msg* y = keyboardDM(s2, 3, last->sender_ts, last->text);
+  CHECK(y->ack == last->ack && ackRecv(s2, y->ack, clock_ms) && y->status == ST_ACKED);
+  // a heard entry of a long lifetime and fifteen waiting with less time left: the heard one still goes first
+  resetLog();
+  SentState s3 = {};
+  timeout_ms = DIRECT_7_HOPS_SF12_MS;
+  Msg* slow = keyboardDM(s3, 0, 1800000500, "slow, answered");
+  CHECK(ackRecv(s3, slow->ack, clock_ms));
+  timeout_ms = FAST_TIMEOUT_MS;
+  for (int i = 0; i < MAX_SENT_ACKS - 1; i++) {
+    idle(1000);
+    char t[16];
+    snprintf(t, sizeof(t), "fast %d", i);
+    m[i] = keyboardDM(s3, 1, 1800000600 + i, t);
+  }
+  Msg* z = keyboardDM(s3, 2, 1800000700, "needs room");
+  for (int i = 0; i < MAX_SENT_ACKS - 1; i++) CHECK(ackRecv(s3, m[i]->ack, clock_ms) && m[i]->status == ST_ACKED);
+  CHECK(ackRecv(s3, z->ack, clock_ms));
+}
+
+// Remembered and ambiguous entries across millis()'s wrap: still ambiguous after it, and gone at the end of their
+// lifetime, after which the value is a new message's alone.
+static void testRememberedAcrossWrap() {
+  for (uint32_t t : PROBE_TIMEOUTS) {
+    resetLog();
+    timeout_ms = t;
+    uint32_t life = ackLifetime(t);
+    clock_ms = 0xFFFFFFFFu - 1000;
+    SentState st = {};
+    Msg* e = keyboardDM(st, 0, 1800000070, "wrap both");
+    Msg* f = keyboardDM(st, 1, 1800000070, "wrap both");
+    idle(2000);   // across the wrap
+    CHECK(ackRecv(st, e->ack, clock_ms) && e->status == ST_SENDING && f->status == ST_SENDING);
+    Msg* g = keyboardDM(st, 2, 1800000070, "wrap both");
+    CHECK(ackRecv(st, g->ack, clock_ms) && g->status == ST_SENDING);
+    idle(life - 2001);   // e's and f's last millisecond; g's has 2 s more
+    CHECK(liveEntries(st) == 0);   // all heard
+    Msg* h = keyboardDM(st, 3, 1800000070, "wrap both");
+    CHECK(ackRecv(st, h->ack, clock_ms) && h->status == ST_SENDING);
+    idle(life);   // all gone
+    Msg* k = keyboardDM(st, 4, 1800000070, "wrap both");
+    CHECK(ackRecv(st, k->ack, clock_ms) && k->status == ST_ACKED);
+  }
+}
+
+// Entries of different lifetimes: the ambiguity is remembered while either entry is kept, whichever ends first, and
+// a message renewing its entry (the same attempt again) stays ambiguous.
+static void testRememberedMixedLifetimes() {
+  for (int slow_first = 0; slow_first < 2; slow_first++) {
+    resetLog();
+    SentState st = {};
+    timeout_ms = slow_first ? DIRECT_7_HOPS_SF12_MS : FAST_TIMEOUT_MS;
+    Msg* e = keyboardDM(st, 0, 1800000070, "mixed");
+    timeout_ms = slow_first ? FAST_TIMEOUT_MS : DIRECT_7_HOPS_SF12_MS;
+    Msg* f = keyboardDM(st, 1, 1800000070, "mixed");
+    Msg* fast = slow_first ? f : e;
+    idle(60000);
+    CHECK(ackRecv(st, e->ack, clock_ms));
+    idle(ACK_LIFETIME_MS);   // the fast one's entry has ended, the slow one's is remembered
+    timeout_ms = FAST_TIMEOUT_MS;
+    expectAck(st, *fast, clock_ms, timeout_ms);   // the fast one's attempt again (attempt 4 repeats 0)
+    CHECK(ackRecv(st, fast->ack, clock_ms) && e->status == ST_SENDING && f->status == ST_SENDING);
+    Msg* g = keyboardDM(st, 2, 1800000070, "mixed");
+    CHECK(ackRecv(st, g->ack, clock_ms) && g->status == ST_SENDING);
+    idle(2 * DIRECT_7_HOPS_SF12_MS);   // every entry has ended
+    Msg* h = keyboardDM(st, 3, 1800000070, "mixed");
+    CHECK(ackRecv(st, h->ack, clock_ms) && h->status == ST_ACKED);
+  }
+}
+
+// The lifetime bound over a long uptime rests on ChatClient::loop freeing expired entries on every pass
+// (ackExpire): with a sweep every minute for longer than one wrap, no entry matches again, waiting, heard or
+// ambiguous, and new ones match.
+static void testSweepOverLongUptime() {
+  for (uint32_t t : PROBE_TIMEOUTS) {
+    resetLog();
+    timeout_ms = t;
+    SentState st = {};
+    Msg* waiting = keyboardDM(st, 0, 1800000000, "never answered");
+    Msg* heard = keyboardDM(st, 1, 1800000001, "answered");
+    Msg* e = keyboardDM(st, 2, 1800000002, "same to both");
+    Msg* f = keyboardDM(st, 3, 1800000002, "same to both");
+    CHECK(ackRecv(st, heard->ack, clock_ms) && ackRecv(st, e->ack, clock_ms));
+    waiting->status = e->status = f->status = ST_FAILED;
+    heard->status = ST_SENT;   // so that a match would show
+    for (uint64_t total = 0; total < (1ull << 32) + 20 * 60000ull; total += 60000) {
+      idle(60000);
+      ackExpire(st, clock_ms);
+    }
+    CHECK(!ackRecv(st, waiting->ack, clock_ms) && !ackRecv(st, heard->ack, clock_ms) && !ackRecv(st, e->ack, clock_ms));
+    CHECK(waiting->status == ST_FAILED && heard->status == ST_SENT && e->status == ST_FAILED && f->status == ST_FAILED);
+    timeout_ms = FAST_TIMEOUT_MS;
+    Msg* a = keyboardDM(st, 4, 1900000000, "fresh");
+    Msg* b = keyboardDM(st, 5, 1800000002, "same to both");   // the old ambiguous value, long gone
+    CHECK(ackRecv(st, a->ack, clock_ms) && a->status == ST_ACKED);
+    CHECK(ackRecv(st, b->ack, clock_ms) && b->status == ST_ACKED);
   }
 }
 
@@ -1589,6 +1764,32 @@ static void testAppEvicted() {
   delete w;
 }
 
+// After an ambiguous ACK the app's attempt 4 expects attempt 0's value again (MeshCore's ACK covers attempt & 3): it
+// renews its remembered entry, which stays ambiguous, so a later copy of the other contact's ACK can't mark it.
+// Before, the entries were dropped, attempt 4 made a new one, and the copy marked the wrong DM [ok].
+static void testAmbiguousNotRevivedByAttempt4() {
+  World* w = new World();
+  w->dm(APP_TXT_PLAIN, 0, 1800001200, 0, "same to both");   // to A
+  uint32_t v0 = w->lastAck();
+  w->dm(APP_TXT_PLAIN, 0, 1800001200, 1, "same to both");   // to B, the same second
+  CHECK(w->lastAck() == v0);
+  CHECK(ackRecv(w->st, v0, clock_ms));   // B's ACK: whose it is can't be told
+  CHECK(msgs[0].status == ST_SENT && msgs[1].status == ST_SENT);
+  for (uint8_t a = 1; a <= 4; a++) {   // the app retries A, which never heard its ACK
+    idle(15000);
+    w->dm(APP_TXT_PLAIN, a, 1800001200, 0, "same to both");
+  }
+  CHECK(w->lastAck() == v0);
+  idle(1000);
+  CHECK(ackRecv(w->st, v0, clock_ms));   // a later copy of B's ACK (or A's own: still can't be told)
+  CHECK(msgs[0].status == ST_SENT && msgs[1].status == ST_SENT);
+  CHECK(!ackRecv(w->st, v0, clock_ms));
+  w->dm(APP_TXT_PLAIN, 5, 1800001200, 0, "same to both");   // attempt 5: attempt 1's value, A's alone
+  CHECK(ackRecv(w->st, w->lastAck(), clock_ms));
+  CHECK(msgs[0].status == ST_ACKED && msgs[1].status == ST_SENT);
+  delete w;
+}
+
 // After a reboot the app can send again a message this device logged before it (the same timestamp and text): its
 // record, loaded from flash, is updated and expects the ACK again, so the ACK marks it, and its repeats count on it.
 // No other loaded record is marked or counted: not one typed here of the same message, nor one whose direction is
@@ -1836,6 +2037,12 @@ int main() {
   testFullTableLeastTimeLeft();
   testEvictedRecord();
   testLoadedRecordNotAcked();
+  testHeardAckRemembered();
+  testAmbiguousAckRemembered();
+  testRememberedMakeRoomFirst();
+  testRememberedAcrossWrap();
+  testRememberedMixedLifetimes();
+  testSweepOverLongUptime();
   testEchoes();
   testEchoSameMessage();
   testEchoQueued();
@@ -1857,6 +2064,7 @@ int main() {
   testAppAckExpires();
   testAppDmLifetime();
   testAppEvicted();
+  testAmbiguousNotRevivedByAttempt4();
   testLoadedAppRecordSentAgain();
   testPrefixTwins();
   testAppEchoes();

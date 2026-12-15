@@ -66,16 +66,20 @@ static bool sameMessage(const SentAck& a, const SentAck& b) {
   return a.sender_ts == b.sender_ts && a.text_hash == b.text_hash && memcmp(a.conv, b.conv, CONV_ID_LEN) == 0;
 }
 
+// The order in which entries make room: free, heard (remembered only), then still waited for
+static int roomOrder(const SentAck& sa) { return sa.ack == 0 ? 0 : sa.heard ? 1 : 2; }
+
 // Attempts 4 and up expect the same ACKs as 0-3 (MeshCore hashes attempt & 3; the app makes up to 8): one entry each,
-// kept until the latest end of its attempts' lifetimes (a short attempt doesn't cut a long one's wait). A new entry
-// takes a free one (expired ones are freed first), else the one with the least time left: the one nearest its end,
-// which with lifetimes of their own need not be the oldest.
+// kept until the latest end of its attempts' lifetimes (a short attempt doesn't cut a long one's wait), and waited for
+// again. A new entry takes a free one (expired ones are freed first), else a heard one, else one still waited for:
+// of those, the one with the least time left, the one nearest its end (with lifetimes of their own not always the
+// oldest).
 // An ACK doesn't say who sent it, and its value doesn't depend on the recipient: the same text sent to two contacts
 // in the same second expects the same ACK from both. That is seen here, when the second entry is made, and both are
-// marked ambiguous for as long as they are kept, so it still holds once one of them has been overwritten.
+// marked ambiguous for as long as they are kept (heard or not), so it still holds once one of them has gone.
 void expectAck(SentState& st, const Msg& m, uint32_t ms, uint32_t timeout) {
   if (m.ack == 0) return;   // 0 marks a free entry
-  ackExpire(st, ms);   // from here, an entry is kept (live) or free
+  ackExpire(st, ms);   // from here, an entry is kept or free
   uint32_t life = ackLifetime(timeout);
   SentAck e = {};
   e.ack = m.ack;
@@ -87,14 +91,17 @@ void expectAck(SentState& st, const Msg& m, uint32_t ms, uint32_t timeout) {
   int slot = -1;
   for (int a = 0; a < MAX_SENT_ACKS; a++) {
     SentAck& sa = st.acks[a];
-    if (sa.ack == 0) {
-      if (slot < 0 || st.acks[slot].ack != 0) slot = a;   // the first free one
-    } else if (sa.ack == e.ack && sameMessage(sa, e)) {
-      if (timeLeft(sa, ms) < life) sa.expires = e.expires;   // the same attempt again: kept for the longer wait
+    if (sa.ack == e.ack && sameMessage(sa, e)) {   // the same attempt again (never a free one: e.ack is not 0)
+      if (timeLeft(sa, ms) < life) sa.expires = e.expires;   // kept for the longer wait
       sa.kinds |= e.kinds;
+      sa.heard = false;
       return;
-    } else if (slot < 0 || (st.acks[slot].ack != 0 && timeLeft(sa, ms) < timeLeft(st.acks[slot], ms))) {
-      slot = a;   // the least time left so far
+    }
+    if (slot < 0) {
+      slot = a;
+    } else {
+      int o = roomOrder(sa), so = roomOrder(st.acks[slot]);
+      if (o < so || (o == so && timeLeft(sa, ms) < timeLeft(st.acks[slot], ms))) slot = a;   // free ones: the first
     }
   }
   for (int a = 0; a < MAX_SENT_ACKS; a++) {   // kept entries only: an expired one counts for nothing
@@ -113,25 +120,25 @@ static bool markAcked(Msg* m) {
 // An ACK may belong to any attempt, and over many flood hops it can arrive after a retry or after giving up (within
 // the lifetime). It marks this session's records of its message (sent_msgs.h): the same message logged twice (typed
 // here and sent by the app in the same second, or typed twice) went on air as the same packet, so the ACK is for
-// both. An ambiguous ACK marks nothing, and its entries are dropped, so no later copy of it can mark the wrong one.
-// An ACK is a 32-bit value heard on air: another node's ACK with the value of an entry still kept marks ours too (the
-// protocol can't tell them apart).
+// both. An ambiguous ACK marks nothing. Either way the entries are heard: a later copy changes nothing, and their
+// value stays remembered to their end. An ACK is a 32-bit value heard on air: another node's ACK with the value of
+// an entry still waited for marks ours too (the protocol can't tell them apart).
 bool ackRecv(SentState& st, uint32_t ack, uint32_t ms) {
   if (ack == 0) return false;   // 0 marks a free entry
   ackExpire(st, ms);
-  int first = -1;
-  bool ambiguous = false;
+  int entry = -1;
+  bool ambiguous = false, waited = false;
   for (int a = 0; a < MAX_SENT_ACKS; a++) {
-    if (st.acks[a].ack != ack) continue;
-    if (first < 0) first = a;
-    if (st.acks[a].ambiguous) ambiguous = true;
+    SentAck& sa = st.acks[a];
+    if (sa.ack != ack) continue;
+    entry = a;   // the only one, unless ambiguous
+    if (sa.ambiguous) ambiguous = true;
+    if (!sa.heard) waited = true;
+    sa.heard = true;
   }
-  if (first < 0) return false;
-  if (ambiguous) {
-    for (int a = 0; a < MAX_SENT_ACKS; a++) if (st.acks[a].ack == ack) st.acks[a].ack = 0;
-    return true;
-  }
-  SentAck& sa = st.acks[first];
+  if (!waited) return false;   // not ours, or a copy of one heard already
+  if (ambiguous) return true;
+  const SentAck& sa = st.acks[entry];
   bool changed = false;
   if (sa.kinds & SENT_TYPED) {
     changed |= markAcked(newestSent(SENT_TYPED, sa.conv, sa.sender_ts, sa.text_hash));
@@ -146,7 +153,6 @@ bool ackRecv(SentState& st, uint32_t ack, uint32_t ms) {
     msgsChanged();
     msg_seq++;   // redraw
   }
-  sa.ack = 0;   // the same ACK can arrive more than once
   return true;
 }
 

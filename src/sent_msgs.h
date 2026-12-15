@@ -40,17 +40,23 @@
 // OUT_DEVICE or OUT_APP: damaged or another firmware's) never.
 enum { SENT_TYPED = 1, SENT_APP = 2 };   // kinds of sender of a message of ours (Msg.out OUT_DEVICE, OUT_APP)
 
+// An entry stays for its whole lifetime, also once its ACK has come (heard): its value is remembered, so another
+// message expecting the same value later is ambiguous too, and no copy of the first ACK can mark it. When room is
+// needed a free entry goes first, then a heard one, then one still waited for, each the one with the least time left:
+// as many entries are waited for as when a heard one was freed, and a remembered value is the first thing forgotten
+// (then, as for a copy heard after the lifetime, the copy is taken for the later message).
 struct SentAck {
   uint32_t ack, sender_ts, text_hash;
   uint32_t expires;          // millis(): its lifetime after the attempt went out (the latest such, of its attempts)
   uint8_t  conv[CONV_ID_LEN];
   uint8_t  kinds : 2;        // SENT_*: who sent the message expecting it
   uint8_t  ambiguous : 1;    // another message expected the same ACK value while this one was kept
+  uint8_t  heard : 1;        // its ACK came (or one that marked nothing, ambiguous) since an attempt last expected it
 };
 enum { ECHO_OFF, ECHO_WAIT_TX, ECHO_COUNT };
 
 struct SentState {
-  SentAck acks[MAX_SENT_ACKS];   // a free one (ack 0; expired ones are freed) is taken first, else the oldest
+  SentAck acks[MAX_SENT_ACKS];   // free: ack 0 (expired ones are freed)
   // our latest channel message, to count repeaters re-sending it (like the apps' "heard N repeats"): its packet hash
   // is taken when it is transmitted (echoTx), then received packets with that hash are its repeats
   uint8_t  echo;          // ECHO_*
@@ -66,7 +72,8 @@ Msg* findSent(const uint8_t conv[], uint32_t sender_ts, uint32_t text_hash);   /
 uint32_t ackLifetime(uint32_t timeout);   // how long an attempt's entry is kept: timeout = its est_timeout (ms)
 // A DM attempt went out at ms: m.ack is the ACK it expects, timeout how long it waits for it (est_timeout)
 void expectAck(SentState& st, const Msg& m, uint32_t ms, uint32_t timeout);
-bool ackRecv(SentState& st, uint32_t ack, uint32_t ms);     // true = one we expected: its message is ACKed (if logged)
+bool ackRecv(SentState& st, uint32_t ack, uint32_t ms);   // true = one waited for: its message is ACKed (if logged
+                                                          // and not ambiguous)
 void ackExpire(SentState& st, uint32_t ms);   // frees expired entries (ChatClient::loop, every pass)
 void echoArm(SentState& st, const Msg* m);       // a channel message was just queued to send (NULL: one not logged)
 void echoTx(SentState& st, const uint8_t hash[ECHO_HASH_LEN]);   // a channel packet of ours was transmitted
