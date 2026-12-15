@@ -82,6 +82,10 @@ void msgsLoad();
 
 void storeLoop();           // performs lazy saves
 void storeFlush();          // saves anything pending now (before power off)
+// Which files aren't being saved, for the screen: "" or e.g. "msgs+prefs" ("replies": quick replies). Held since the
+// boot (file_swap.h: the flash holds, or may hold, more than was read, and is never written over before a reboot), or
+// the last save failed (the log retries; prefs and replies save again at their next change).
+const char* storeNotSaving();
 const LazySave& msgsSaveState();   // the log's save counts (the serial health line)
 const char* msgsFileFlags();   // what the boot found that no save has cleared yet, for the health line: "" when the
                                // log came whole from /msgs (file_swap.h swapFlags)

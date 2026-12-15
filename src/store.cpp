@@ -1,6 +1,8 @@
 #include <SPIFFS.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include "file_swap.h"
 #include "lazy_save.h"
 #include "store.h"
@@ -42,11 +44,28 @@ static long spiffsSize(const char* path) {
   return errno == ENOENT ? FILE_ABSENT : FILE_UNKNOWN;
 }
 
-static long spiffsRead(const char* path, void* dst, size_t len) {
-  File f = SPIFFS.open(path, "r");
-  long n = f && !f.isDirectory() ? (long)f.read((uint8_t*)dst, len) : -1;   // short at an error, as at the end
-  f.close();
-  return n;
+// Why a read stopped short matters too (file_swap.h): ESP-IDF's SPIFFS sets ENOENT for a name it can't find and for
+// data pages already deleted (the name listed, its data gone: SPIFFS_ERR_DELETED, checked as pages are read); any
+// other failure, including pages reused since, is EIO. Arduino's File hides errno, so this reads through the VFS. A
+// read that fails part-way returns nothing of that call, so it reads a page at a time: what came before is kept.
+static long spiffsRead(const char* path, void* dst, size_t len, uint8_t* how) {
+  char full[40];
+  snprintf(full, sizeof(full), "/spiffs%s", path);
+  *how = READ_OK;
+  int fd = open(full, O_RDONLY);
+  if (fd < 0) {
+    *how = errno == ENOENT ? READ_GONE : READ_FAILED;
+    return 0;
+  }
+  size_t got = 0;
+  while (got < len) {
+    ssize_t r = read(fd, (uint8_t*)dst + got, len - got < 256 ? len - got : 256);
+    if (r < 0) *how = errno == ENOENT ? READ_GONE : READ_FAILED;
+    if (r <= 0) break;   // 0: its end
+    got += (size_t)r;
+  }
+  close(fd);
+  return (long)got;
 }
 
 static bool spiffsRemove(const char* path) { return SPIFFS.remove(path); }
@@ -85,16 +104,20 @@ void prefsDefaults() {
 
 // A whole /prefs is a v1 file (it ends at reserved) or longer, up to this firmware's (store.h Prefs).
 static SwapFile prefs_file = { "/prefs", 1, offsetof(Prefs, auto_add), sizeof(Prefs), false, false, HOLD_NONE,
-                                FILE_ABSENT };
+                                FILE_ABSENT, GONE_NONE, false };
 
 void prefsLoad() {
   prefsDefaults();
   loadFile(prefs_file, &prefs, sizeof(prefs));   // a shorter (older) file leaves the newer fields at their defaults
   if (prefs.version != PREFS_VERSION) prefsDefaults();
+  if (prefs_file.gone) prefsSave();   // lost on flash (file_swap.h): saved again now, not at the next change
 }
 
+static bool prefs_failed = false;   // the last save failed (storeNotSaving)
+
 void prefsSave() {
-  if (!writeFile(prefs_file, &prefs, sizeof(prefs))) Serial.println("prefs save failed");
+  prefs_failed = !writeFile(prefs_file, &prefs, sizeof(prefs));
+  if (prefs_failed) Serial.println("prefs save failed");
 }
 
 // ---- quick replies ----
@@ -110,7 +133,9 @@ int quickCount() {
   return n;
 }
 
-static SwapFile quick_file = { "/quick", sizeof(quick), 1, 1, false, false, HOLD_NONE, FILE_ABSENT };
+static bool quick_failed = false;   // the last save failed (storeNotSaving)
+static SwapFile quick_file = { "/quick", sizeof(quick), 1, 1, false, false, HOLD_NONE, FILE_ABSENT, GONE_NONE,
+                                false };
 
 void quickLoad() {
   if (loadFile(quick_file, quick, sizeof(quick)) == (long)sizeof(quick)) {
@@ -119,6 +144,7 @@ void quickLoad() {
   }
   memset(quick, 0, sizeof(quick));
   for (int i = 0; i < QUICK_COUNT; i++) StrHelper::strncpy(quick[i], QUICK_DEFAULTS[i], QUICK_LEN);
+  if (quick_file.gone) quickSave();   // lost on flash (file_swap.h): saved again now, not at the next change
 }
 
 void quickSave() {
@@ -129,7 +155,8 @@ void quickSave() {
     n++;
   }
   for (int i = n; i < QUICK_COUNT; i++) memset(quick[i], 0, QUICK_LEN);
-  if (!writeFile(quick_file, quick, sizeof(quick))) Serial.println("quick save failed");
+  quick_failed = !writeFile(quick_file, quick, sizeof(quick));
+  if (quick_failed) Serial.println("quick save failed");
 }
 
 // ---- contacts ----
@@ -216,7 +243,8 @@ void msgsDeleteConv(const uint8_t conv[]) {
   msgsChanged();
 }
 
-static SwapFile msgs_file = { "/msgs", sizeof(Msg), 0, MSG_LOG_SIZE, false, false, HOLD_NONE, FILE_ABSENT };
+static SwapFile msgs_file = { "/msgs", sizeof(Msg), 0, MSG_LOG_SIZE, false, false, HOLD_NONE, FILE_ABSENT,
+                               GONE_NONE, false };
 
 void msgsLoad() {
   long n = loadFile(msgs_file, msgs, sizeof(msgs)) / (long)sizeof(Msg);   // its whole records
@@ -224,28 +252,42 @@ void msgsLoad() {
     Msg& m = msgs[msg_count++];
     if (m.status == ST_SENDING) m.status = ST_FAILED;   // retries don't survive a reboot
   }
+  if (msgs_file.gone) msgsChanged();   // lost on flash (file_swap.h): what was kept is saved again soon
 }
 
-static void msgsSave() {
+static void msgsSave(bool last) {   // last: no retry follows (power off)
   bool ok = writeFile(msgs_file, msgs, msg_count * sizeof(Msg));
   lazyAttempted(msgs_save, millis(), ok);   // unsaved until a save completes
-  if (!ok) {
-    Serial.printf("msgs save failed (%u of %u attempts), next try in %u s\n", (unsigned)msgs_save.failed,
-                  (unsigned)msgs_save.attempts, (unsigned)(LAZY_RETRY_MS / 1000));
-  }
+  if (ok) return;
+  Serial.printf("msgs save failed (%u of %u attempts)", (unsigned)msgs_save.failed, (unsigned)msgs_save.attempts);
+  if (last) Serial.println();
+  else Serial.printf(", next try in %u s\n", (unsigned)(LAZY_RETRY_MS / 1000));
 }
 
 // ---- housekeeping ----
 
 void storeLoop() {
-  if (lazyDue(msgs_save, millis())) msgsSave();
+  if (lazyDue(msgs_save, millis())) msgsSave(false);
 }
 
 const LazySave& msgsSaveState() { return msgs_save; }
 const char* msgsFileFlags() { return swapFlags(msgs_file); }
 
+const char* storeNotSaving() {
+  const char* names[] = { msgs_file.hold || msgs_save.failing ? "msgs" : NULL,
+                          prefs_file.hold || prefs_failed ? "prefs" : NULL,
+                          quick_file.hold || quick_failed ? "replies" : NULL };
+  static char what[24];
+  size_t n = 0;
+  what[0] = 0;
+  for (const char* name : names) {
+    if (name) n += snprintf(what + n, sizeof(what) - n, "%s%s", n ? "+" : "", name);
+  }
+  return what;
+}
+
 void storeFlush() {
-  if (msgs_save.unsaved) msgsSave();   // at once, even while a failed save waits for its retry
+  if (msgs_save.unsaved) msgsSave(true);   // at once, even while a failed save waits for its retry
 }
 
 void storeWipe() {
