@@ -703,8 +703,9 @@ static std::vector<uint32_t> deviceRun(uint32_t ms) {
   return at;
 }
 
-// #8 + #11 glue: CardputerBoard::handleCommand (main.cpp:152-155), powerOffSave (main.cpp:259-268), powerOff
-// (main.cpp:270-271), powerOffScreen (ui.cpp:304-320: the save at 314-317), CardputerBoard::powerOff (main.cpp:251);
+// #8 + #11 glue (composed tree dd0c005): CardputerBoard::handleCommand (main.cpp:152-155), powerOffSave
+// (main.cpp:260-268), powerOff (main.cpp:270-271), powerOffScreen (ui.cpp:311-327: the save at 321-324),
+// CardputerBoard::powerOff (main.cpp:251);
 // MyMesh::handleCommand's order (MyMesh.cpp:2095-2107 @81dbae5): the board's hook first, then "reboot", "poweroff".
 static bool off_save_done = false, off_saved = false;
 static int screen_not_saved = 0, deep_sleeps = 0, cli_reboots = 0;
@@ -713,7 +714,7 @@ static bool powerOffSave() {
   off_save_done = true;
   storeFlush();   // wdStop() first: the logger isn't modelled
   off_saved = !msgsSaveState().unsaved;
-  Serial.println(off_saved ? "power off: msgs on flash" : "power off: msgs NOT saved");
+  Serial.println(off_saved ? "power off: nothing unsaved" : "power off: msgs NOT saved");
   return off_saved;
 }
 static void powerOffNow() {   // main.cpp powerOff(): the save (once), then deep sleep
@@ -942,9 +943,11 @@ static void testRebootSaveRefusedByHoldIsReported() {
   for (int i = 0; i < 6; i++) v.push_back(rec(CONV_DM, 1, 0, ST_RECV, 1800008000 + i, "older"));
   putLog(v);
   std::vector<uint8_t> file = fakefs.files["/msgs"];
-  fakefs.read_keep = 3 * sizeof(Msg) + 10;   // the read stops early: HOLD_READ
+  fakefs.read_keep = 3 * sizeof(Msg) + 10;   // the read stops early (EIO): HOLD_READ
   powerCycle();
-  CHECK(msgCount() == 3 && strcmp(msgsFileFlags(), " held") == 0);
+  // #9 6755551 reads 256 bytes a call and a failed call returns nothing: what came before the failing page is kept
+  long kept = (fakefs.read_keep / 256 * 256) / (long)sizeof(Msg);
+  CHECK(kept >= 1 && msgCount() == kept && strcmp(msgsFileFlags(), " held") == 0);
   fakefs.read_keep = -1;
   fake_millis = 1000;
   appDM(2, 0, 1800008100, "sent during the hold");
@@ -984,9 +987,9 @@ static void testCliRebootAndPowerOffSaveOnce() {
   typedDM(0, 1800009001, "before cli poweroff");
   cliCommand("poweroff");
   CHECK(msgsSaveState().attempts == 2 && deep_sleeps == 1 && screen_not_saved == 0 && off_saved);
-  CHECK(strcmp(Serial.last, "power off: msgs on flash") == 0 && flashLog().size() == 2);
+  CHECK(strcmp(Serial.last, "power off: nothing unsaved") == 0 && flashLog().size() == 2);
   resetPowerOff();
-  cliCommand("shutdown");   // nothing unsaved: no attempt, and it truthfully reports the log on flash
+  cliCommand("shutdown");   // nothing unsaved: no attempt, and it says so
   CHECK(msgsSaveState().attempts == 2 && deep_sleeps == 1 && off_saved && screen_not_saved == 0);
   // a save that fails: the CLI power off still makes one attempt only (the hook passes "poweroff" on unsaved)
   resetPowerOff();
@@ -1018,7 +1021,7 @@ static void testPowerOffTruthful() {
     powerOffNow();   // powerOff() asks again: no second attempt
     bool ok = mode == 0;
     CHECK(deep_sleeps == 2 && msgsSaveState().attempts == 1 && off_saved == ok && screen_not_saved == (ok ? 0 : 1));
-    CHECK(strcmp(Serial.last, ok ? "power off: msgs on flash" : "power off: msgs NOT saved") == 0);
+    CHECK(strcmp(Serial.last, ok ? "power off: nothing unsaved" : "power off: msgs NOT saved") == 0);
     CHECK(flashLog().size() == (ok ? 4u : 3u));
     fakefs.clearFaults();
   }

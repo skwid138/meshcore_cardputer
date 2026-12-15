@@ -4,10 +4,12 @@
 // comes back as a directory (truthy, isDirectory(), reads nothing); File::write() reports what reached the stdio
 // buffer and close() returns nothing; SPIFFS can't rename onto an existing name.
 #include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <map>
 #include <string>
 #include <vector>
@@ -23,8 +25,13 @@ struct FakeFs {
   // #9 (0fd767e) asks stat() for a size (store.cpp spiffsSize): a failed query is EIO, not ENOENT
   std::string stat_fail_path;  // "" = any path
   int stat_fails = 0;          // > 0: that many queries of stat_fail_path fail with EIO
-  long read_keep = -1;         // >= 0: a read stops after this many bytes (a flash read error, short)
+  long read_keep = -1;         // >= 0: a read stops after this many bytes (a flash read error: EIO)
   int stats = 0;
+  // #9 6755551: a name listed whose data are gone (its other name removed, or a save writing it again cut): its size
+  // is still listed, and a read fails with ENOENT once it reaches the gap (SPIFFS_ERR_DELETED)
+  std::string gone_path;
+  long gone_after = -1;        // >= 0: reading gone_path fails (ENOENT) past this many bytes
+  int fd_reads = 0;
 
   bool change() {   // one change to the flash; false: the power was cut before it
     if (cut) return false;
@@ -38,9 +45,10 @@ struct FakeFs {
   bool has(const char* p) const { return files.count(p) != 0; }
   void clearFaults() {
     rename_fails = remove_fails = false;
-    write_keep = ops_left = read_keep = -1;
+    write_keep = ops_left = read_keep = gone_after = -1;
     stat_fails = 0;
     stat_fail_path.clear();
+    gone_path.clear();
     cut = false;
   }
 };
@@ -81,6 +89,8 @@ public:
     return fakefs.cut ? n : len;   // the stdio buffer took it all (a failed flush at close goes unseen)
   }
   void close() { valid = false; }
+  size_t fakeRead(uint8_t* buf, size_t len) { return read(buf, len); }   // read() and close() are macros below
+  void fakeClose() { close(); }
 };
 
 struct FakeSpiffs {
@@ -92,6 +102,7 @@ struct FakeSpiffs {
     fakefs.files[path].clear();   // "w": created or truncated
     return File(path, false, true);
   }
+  File fakeOpen(const char* path, const char* mode, bool create = false) { return open(path, mode, create); }
   bool exists(const char* path) { return fakefs.has(path); }
   bool remove(const char* path) {
     fakefs.removes++;
@@ -138,3 +149,54 @@ inline int fakeStat(const char* full, struct stat* st) {
   return 0;
 }
 #define stat(p, s) fakeStat(p, s)
+
+// #9 6755551's spiffsRead() (store.cpp) reads "/spiffs<path>" through the VFS (open/read/close) to see errno: ENOENT for a
+// missing name and for data the file system reports deleted (READ_GONE), EIO for any other failure. Answered from the
+// fake. A read that fails part-way returns -1 and nothing of that call, as store.cpp's comment says of ESP-IDF's SPIFFS
+// (it reads 256 bytes a call, so what came before is kept). Variadic function-like macros map open/read/close to
+// fake* names: SPIFFS.open(...), f.read(...) and f.close() reach the aliases above, open(full, flags), read(fd, ...) and
+// close(fd) the functions here.
+struct FakeFd {
+  std::string path;
+  size_t pos;
+};
+inline std::map<int, FakeFd>& fakeFds() {
+  static std::map<int, FakeFd> fds;
+  return fds;
+}
+inline int fakeOpen(const char* full, int flags) {
+  static const char base[] = "/spiffs";
+  static int next_fd = 100;
+  const char* p = full + sizeof(base) - 1;
+  if (flags != O_RDONLY || strncmp(full, base, sizeof(base) - 1) != 0 || !fakefs.has(p)) {
+    errno = ENOENT;
+    return -1;
+  }
+  fakeFds()[next_fd] = FakeFd{ p, 0 };
+  return next_fd++;
+}
+inline long fakeRead(int fd, void* buf, size_t len) {
+  if (!fakeFds().count(fd)) {
+    errno = EBADF;
+    return -1;
+  }
+  fakefs.fd_reads++;
+  FakeFd& f = fakeFds()[fd];
+  const std::vector<uint8_t>& d = fakefs.files[f.path];
+  size_t n = f.pos >= d.size() ? 0 : (d.size() - f.pos < len ? d.size() - f.pos : len);
+  if (n && fakefs.gone_after >= 0 && fakefs.gone_path == f.path && f.pos + n > (size_t)fakefs.gone_after) {
+    errno = ENOENT;
+    return -1;
+  }
+  if (n && fakefs.read_keep >= 0 && f.pos + n > (size_t)fakefs.read_keep) {
+    errno = EIO;
+    return -1;
+  }
+  if (n) memcpy(buf, d.data() + f.pos, n);
+  f.pos += n;
+  return (long)n;
+}
+inline int fakeClose(int fd) { return fakeFds().erase(fd) ? 0 : -1; }
+#define open(...) fakeOpen(__VA_ARGS__)
+#define read(...) fakeRead(__VA_ARGS__)
+#define close(...) fakeClose(__VA_ARGS__)
