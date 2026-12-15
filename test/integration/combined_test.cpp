@@ -913,6 +913,8 @@ static void testRefusedSavesKeepTheCeiling() {
   CHECK(msgsSaveState().failed == msgsSaveState().attempts && msgsSaveState().unsaved);
   CHECK(fakefs.opens_w == opens && fakefs.files["/msgs"] == file && !fakefs.has("/msgs.tmp"));
   CHECK(strstr(Serial.last, "msgs save failed") != NULL);
+  CHECK(strstr(Serial.last, "attempts), next try in 30 s") != NULL);   // a lazy save: a retry follows
+  CHECK(strcmp(storeNotSaving(), "msgs") == 0);
   fakefs.clearFaults();
   powerCycle();   // the next boot reads it again
   CHECK(msgCount() == 5);
@@ -948,6 +950,7 @@ static void testRebootSaveRefusedByHoldIsReported() {
   // #9 6755551 reads 256 bytes a call and a failed call returns nothing: what came before the failing page is kept
   long kept = (fakefs.read_keep / 256 * 256) / (long)sizeof(Msg);
   CHECK(kept >= 1 && msgCount() == kept && strcmp(msgsFileFlags(), " held") == 0);
+  CHECK(strcmp(storeNotSaving(), "msgs") == 0);   // #9 6755551: the status bar's "!" and the boot toast
   fakefs.read_keep = -1;
   fake_millis = 1000;
   appDM(2, 0, 1800008100, "sent during the hold");
@@ -955,7 +958,8 @@ static void testRebootSaveRefusedByHoldIsReported() {
   appReboot();
   CHECK(engine.reboots == 1 && reboot_flushes == 1 && engine.unsaved_at_reboot == 1);
   CHECK(msgsSaveState().attempts == 1 && msgsSaveState().failed == 1);
-  CHECK(strstr(Serial.last, "msgs save failed") != NULL);
+  // C-N2: the reboot path's save is the last one (storeFlush: no retry follows), so no "next try in 30 s"
+  CHECK(strcmp(Serial.last, "msgs save failed (1 of 1 attempts)") == 0);
   CHECK(fakefs.opens_w == opens && fakefs.files["/msgs"] == file);
   powerCycle();
   CHECK(msgCount() == 6 && strcmp(msgsFileFlags(), "") == 0);
@@ -971,7 +975,9 @@ static void testRebootSaveFailureIsReported() {
   appDM(1, 0, 1800008300, "not saved");
   fakefs.write_keep = 10;
   appReboot();
-  CHECK(engine.reboots == 1 && engine.unsaved_at_reboot == 1 && strstr(Serial.last, "msgs save failed") != NULL);
+  CHECK(engine.reboots == 1 && engine.unsaved_at_reboot == 1);
+  CHECK(strcmp(Serial.last, "msgs save failed (1 of 2 attempts)") == 0);   // C-N2: no retry promised
+  CHECK(strcmp(storeNotSaving(), "msgs") == 0 && reboot_flushes == 1 && msgsSaveState().attempts == 2);
   CHECK(fakefs.files["/msgs"] == file && !fakefs.has("/msgs.tmp"));
   fakefs.clearFaults();
 }
@@ -1022,9 +1028,69 @@ static void testPowerOffTruthful() {
     bool ok = mode == 0;
     CHECK(deep_sleeps == 2 && msgsSaveState().attempts == 1 && off_saved == ok && screen_not_saved == (ok ? 0 : 1));
     CHECK(strcmp(Serial.last, ok ? "power off: nothing unsaved" : "power off: msgs NOT saved") == 0);
+    if (!ok) CHECK(strcmp(Serial.prev, "msgs save failed (1 of 1 attempts)") == 0);   // the last save: no retry
     CHECK(flashLog().size() == (ok ? 4u : 3u));
     fakefs.clearFaults();
   }
+}
+
+// ---- #9 6755551 x #7: the lost-file state through the resolved msgsLoad()
+
+// /msgs's data are gone part-way (a rename cut between its two steps, then its other name removed; file_swap.h): the
+// boot keeps the whole records read before the gap, #7's check still runs on each of them, and the resolution's gone
+// line saves what was kept within the lazy save's 5 s though nothing else changes. Saves go on (no "!").
+static void testLostLogSavedWithItsCheckedRecords() {
+  freshAll();
+  std::vector<Msg> v;
+  v.push_back(rec(CONV_DM, 1, 0, ST_RECV, 1800010000, "kept 0"));
+  v.push_back(rec(CONV_DM, 1, OUT_DEVICE, ST_SENDING, 1800010001, "kept 1, sending"));   // -> ST_FAILED
+  v.push_back(rec(9, 0, 0, ST_RECV, 1800010002, "damaged"));                            // #7: dropped
+  v.push_back(rec(CONV_DM, 1, 0, ST_RECV, 1800010003, "kept 3"));
+  v.push_back(rec(CONV_DM, 1, 0, ST_RECV, 1800010004, "kept 4"));
+  v.push_back(rec(CONV_DM, 1, 0, ST_RECV, 1800010005, "lost 5"));                       // past the gap
+  v.push_back(rec(CONV_DM, 1, 0, ST_RECV, 1800010006, "lost 6"));
+  putLog(v);
+  fakefs.gone_path = "/msgs";
+  fakefs.gone_after = 4 * 256;   // four pages read: 1024 bytes, 5 whole records
+  powerCycle();
+  CHECK((fakefs.gone_after / 256 * 256) / (long)sizeof(Msg) == 5);
+  CHECK(msgCount() == 4 && strcmp(msgAt(0)->text, "kept 0") == 0 && msgAt(1)->status == ST_FAILED);
+  CHECK(strcmp(msgAt(2)->text, "kept 3") == 0 && strcmp(msgAt(3)->text, "kept 4") == 0);
+  CHECK(strcmp(msgsFileFlags(), " lost") == 0 && strcmp(storeNotSaving(), "") == 0);
+  CHECK(strstr(Serial.prev, "/msgs: its data were gone on flash (a save was stopped): 940 of 1316 bytes kept") != NULL);
+  CHECK(strcmp(Serial.last, "msgs: 1 damaged records dropped") == 0);
+  CHECK(msgsSaveState().unsaved && msgsSaveState().attempts == 0);
+  CHECK(fakefs.files["/msgs"].size() == 7 * sizeof(Msg));   // the boot wrote nothing
+  runFor(4800);
+  CHECK(msgsSaveState().attempts == 0);   // the quiet time first
+  runFor(400);
+  CHECK(msgsSaveState().attempts == 1 && msgsSaveState().failed == 0 && !msgsSaveState().unsaved);
+  std::vector<Msg> f = flashLog();
+  CHECK(f.size() == 4 && !fakefs.has("/msgs.tmp") && strcmp(msgsFileFlags(), "") == 0);
+  for (size_t i = 0; i < f.size() && i < 4; i++) CHECK(sameBytes(f[i], *msgAt((int)i)));
+  fakefs.clearFaults();   // written again: its data are there
+  powerCycle();
+  CHECK(msgCount() == 4 && strcmp(msgsFileFlags(), "") == 0 && !msgsSaveState().unsaved);
+  CHECK(msgAt(1)->status == ST_FAILED && strcmp(msgAt(3)->text, "kept 4") == 0);
+}
+
+// A save that stopped before its rename (/msgs gone, /msgs.tmp a whole save): the boot renames it in and says so,
+// and #7's check runs on what it read. Nothing was lost, so nothing is saved until the log changes (as #7's own
+// load, testDamagedRecordsSavedAsLoaded).
+static void testRenamedInLogChecked() {
+  freshAll();
+  std::vector<Msg> v;
+  v.push_back(rec(CONV_DM, 1, 0, ST_RECV, 1800010100, "kept"));
+  v.push_back(rec(9, 0, 0, ST_RECV, 1800010101, "damaged"));
+  v.push_back(rec(CONV_DM, 1, OUT_DEVICE, ST_SENDING, 1800010102, "sending"));
+  putLog(v);
+  fakefs.files["/msgs.tmp"] = fakefs.files["/msgs"];
+  fakefs.files.erase("/msgs");
+  powerCycle();
+  CHECK(fakefs.has("/msgs") && !fakefs.has("/msgs.tmp") && strcmp(msgsFileFlags(), "") == 0);
+  CHECK(strstr(Serial.prev, "/msgs: finished a save that stopped before its rename") != NULL);
+  CHECK(msgCount() == 2 && msgAt(1)->status == ST_FAILED && !msgsSaveState().unsaved);
+  CHECK(strcmp(storeNotSaving(), "") == 0);
 }
 
 // ---- ACK update: an ACK marks exactly the record that registered it
@@ -1111,6 +1177,8 @@ int main() {
   testCliRebootAndPowerOffSaveOnce();
   testPowerOffTruthful();
   testAckMarksOnlyTheRegisteringRecord();
+  testLostLogSavedWithItsCheckedRecords();
+  testRenamedInLogChecked();
   if (red_failures) printf("  %d RED check(s) failed: documented defects (see the RED comments)\n", red_failures);
   if (failures) {
     printf("  %d check(s) failed\n", failures);

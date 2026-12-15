@@ -15,6 +15,7 @@ inline uint32_t millis() { return fake_millis; }
 struct FakeSerial {
   int lines = 0;
   char last[256] = {};
+  char prev[256] = {};   // the line before last
   char cur[256] = {};
   explicit operator bool() const { return true; }
   void add(const char* s) {
@@ -29,6 +30,7 @@ struct FakeSerial {
     }
   }
   void endLine() {
+    memcpy(prev, last, sizeof(prev));
     snprintf(last, sizeof(last), "%s", cur);
     cur[0] = 0;
     lines++;
