@@ -117,7 +117,7 @@ static Msg* typedDM(int k, uint32_t ts, const char* text) {
   m->ack = fakeAck(ts, m->attempt, m->text);
   m->status = ST_SENDING;
   m->deadline = millis() + 12000;
-  expectAck(sent, *m, millis());
+  expectAck(sent, *m, millis(), 12000);   // #10 d92be14: the attempt's est_timeout (12 s, the floor D1 assumed)
   msgsChanged();
   return m;
 }
